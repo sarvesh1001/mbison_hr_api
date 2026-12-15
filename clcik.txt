@@ -1,0 +1,2839 @@
+Let's upgrade **`leave`** so it handles real factory/SME policies cleanly:
+1. **Leave Types with Details & Restrictions**: `description` (policy notes), `max_consecutive_days`, `requires_document`, and `is_restricted` (so leaves like **Maternity Leave** aren't auto-given to everyone—only to employees who are granted them or match a rule).
+2. **Scoped Policy Rules (`leave_policy_rules`)**: Override quota or eligibility by **Designation** (e.g., Stitching Worker = 6 CL, Supervisor = 12 CL), **Department**, **Company**, or **Specific Employee**.
+   - **Precedence (most specific wins):** `employee` → `designation` → `department` → `company` → `leave_types.annual_quota` (if not restricted).
+3. **Special Leave Grant (`POST /api/v1/hr/leave/grants`)**: Grant a specific employee special leave (e.g., **Maternity Leave — 182 days** for one worker) with reason/details, updating their balance, writing an audit log, and notifying them.
+
+---
+
+### 1. Migration: `migrations/0007_leave_policies_and_grants.up.sql`
+
+```sql
+-- ============================================================================
+-- 0007_leave_policies_and_grants.up.sql (mbison_hr_db)
+-- Designation/Department/Employee leave rules, policy details & special grants
+-- ============================================================================
+
+ALTER TABLE leave_types
+    ADD COLUMN IF NOT EXISTS description          TEXT,
+    ADD COLUMN IF NOT EXISTS requires_document    BOOLEAN NOT NULL DEFAULT false,
+    ADD COLUMN IF NOT EXISTS max_consecutive_days INT CHECK (max_consecutive_days IS NULL OR max_consecutive_days >= 1),
+    ADD COLUMN IF NOT EXISTS is_restricted        BOOLEAN NOT NULL DEFAULT false;
+
+ALTER TABLE leave_requests
+    ADD COLUMN IF NOT EXISTS attachment_url TEXT;
+
+CREATE TABLE IF NOT EXISTS leave_policy_rules (
+    rule_id        UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    company_id     BIGINT NOT NULL REFERENCES hr_companies(company_id) ON DELETE CASCADE,
+    leave_type_id  UUID NOT NULL REFERENCES leave_types(leave_type_id) ON DELETE CASCADE,
+    scope_type     VARCHAR(20) NOT NULL CHECK (scope_type IN ('company', 'department', 'designation', 'employee')),
+    department_id  UUID REFERENCES hr_org_units(org_unit_id) ON DELETE CASCADE,
+    designation_id UUID REFERENCES hr_org_units(org_unit_id) ON DELETE CASCADE,
+    employee_id    UUID REFERENCES hr_employees(employee_id) ON DELETE CASCADE,
+    annual_quota   NUMERIC(5,2) NOT NULL CHECK (annual_quota >= 0),
+    is_eligible    BOOLEAN NOT NULL DEFAULT true,
+    notes          TEXT,
+    is_active      BOOLEAN NOT NULL DEFAULT true,
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CHECK (
+        (scope_type = 'company'     AND department_id IS NULL AND designation_id IS NULL AND employee_id IS NULL) OR
+        (scope_type = 'department'  AND department_id IS NOT NULL AND designation_id IS NULL AND employee_id IS NULL) OR
+        (scope_type = 'designation' AND designation_id IS NOT NULL AND department_id IS NULL AND employee_id IS NULL) OR
+        (scope_type = 'employee'    AND employee_id IS NOT NULL AND department_id IS NULL AND designation_id IS NULL)
+    )
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_lpr_company
+    ON leave_policy_rules(company_id, leave_type_id)
+    WHERE scope_type = 'company' AND is_active = true;
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_lpr_dept
+    ON leave_policy_rules(company_id, leave_type_id, department_id)
+    WHERE scope_type = 'department' AND is_active = true;
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_lpr_desig
+    ON leave_policy_rules(company_id, leave_type_id, designation_id)
+    WHERE scope_type = 'designation' AND is_active = true;
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_lpr_emp
+    ON leave_policy_rules(company_id, leave_type_id, employee_id)
+    WHERE scope_type = 'employee' AND is_active = true;
+
+CREATE INDEX IF NOT EXISTS idx_lpr_lookup
+    ON leave_policy_rules(company_id, leave_type_id)
+    WHERE is_active = true;
+```
+
+---
+
+### 2. Updated `internal/hr/leave/` (7 files)
+
+#### `internal/hr/leave/errors.go`
+```go
+package leave
+
+import "github.com/bhavikachhabra/mbison-hr-api/internal/apperr"
+
+var (
+	ErrLeaveTypeNotFound     = apperr.NotFound("LEAVE_TYPE_NOT_FOUND", "leave type not found")
+	ErrLeaveTypeExists       = apperr.Conflict("LEAVE_TYPE_EXISTS", "a leave type with this code already exists")
+	ErrInvalidLeaveTypeInput = apperr.Validation("INVALID_INPUT", "code, name, and non-negative annual_quota are required")
+	ErrLeaveTypeInactive     = apperr.Validation("LEAVE_TYPE_INACTIVE", "this leave type is inactive")
+
+	ErrPolicyRuleNotFound   = apperr.NotFound("POLICY_RULE_NOT_FOUND", "leave policy rule not found")
+	ErrInvalidPolicyScope   = apperr.Validation("INVALID_POLICY_SCOPE", "valid scope_type (company, department, designation, employee) and matching target ID are required")
+	ErrNotEligibleForLeave  = apperr.Forbidden("NOT_ELIGIBLE_FOR_LEAVE", "employee is not eligible for this leave type under current policy")
+	ErrMaxConsecutiveDays   = apperr.Validation("MAX_CONSECUTIVE_DAYS_EXCEEDED", "requested days exceed max consecutive days allowed for this leave type")
+
+	ErrEmployeeNotFound     = apperr.NotFound("EMPLOYEE_NOT_FOUND", "employee not found in this company")
+	ErrInvalidDates         = apperr.Validation("INVALID_DATES", "valid start_date and end_date (YYYY-MM-DD, end >= start) are required")
+	ErrCrossYearLeave       = apperr.Validation("CROSS_YEAR_LEAVE", "leave request must start and end within the same calendar year")
+	ErrInsufficientBalance  = apperr.Conflict("INSUFFICIENT_LEAVE_BALANCE", "not enough leave balance")
+	ErrOverlappingLeave     = apperr.Conflict("OVERLAPPING_LEAVE", "employee already has a pending or approved leave overlapping these dates")
+	ErrLeaveRequestNotFound = apperr.NotFound("LEAVE_REQUEST_NOT_FOUND", "leave request not found")
+	ErrAlreadyReviewed      = apperr.Conflict("ALREADY_REVIEWED", "leave request has already been processed")
+	ErrForbiddenSelfOnly    = apperr.Forbidden("FORBIDDEN", "you can only manage your own leave requests")
+)
+```
+
+#### `internal/hr/leave/models.go`
+```go
+package leave
+
+import (
+	"time"
+
+	"github.com/google/uuid"
+)
+
+const (
+	StatusPending   = "pending"
+	StatusApproved  = "approved"
+	StatusRejected  = "rejected"
+	StatusCancelled = "cancelled"
+
+	ScopeCompany     = "company"
+	ScopeDepartment  = "department"
+	ScopeDesignation = "designation"
+	ScopeEmployee    = "employee"
+)
+
+type LeaveType struct {
+	LeaveTypeID        uuid.UUID `json:"leave_type_id"`
+	CompanyID          int64     `json:"company_id"`
+	Code               string    `json:"code"`
+	Name               string    `json:"name"`
+	Description        *string   `json:"description,omitempty"`
+	IsPaid             bool      `json:"is_paid"`
+	AnnualQuota        float64   `json:"annual_quota"`
+	RequiresDocument   bool      `json:"requires_document"`
+	MaxConsecutiveDays *int      `json:"max_consecutive_days,omitempty"`
+	IsRestricted       bool      `json:"is_restricted"`
+	IsActive           bool      `json:"is_active"`
+	CreatedAt          time.Time `json:"created_at"`
+}
+
+type LeavePolicyRule struct {
+	RuleID          uuid.UUID  `json:"rule_id"`
+	CompanyID       int64      `json:"company_id"`
+	LeaveTypeID     uuid.UUID  `json:"leave_type_id"`
+	LeaveTypeCode   string     `json:"leave_type_code,omitempty"`
+	LeaveTypeName   string     `json:"leave_type_name,omitempty"`
+	ScopeType       string     `json:"scope_type"`
+	DepartmentID    *uuid.UUID `json:"department_id,omitempty"`
+	DepartmentName  *string    `json:"department_name,omitempty"`
+	DesignationID   *uuid.UUID `json:"designation_id,omitempty"`
+	DesignationName *string    `json:"designation_name,omitempty"`
+	EmployeeID      *uuid.UUID `json:"employee_id,omitempty"`
+	EmployeeName    *string    `json:"employee_name,omitempty"`
+	AnnualQuota     float64    `json:"annual_quota"`
+	IsEligible      bool       `json:"is_eligible"`
+	Notes           *string    `json:"notes,omitempty"`
+	IsActive        bool       `json:"is_active"`
+	CreatedAt       time.Time  `json:"created_at"`
+	UpdatedAt       time.Time  `json:"updated_at"`
+}
+
+type LeaveBalance struct {
+	CompanyID          int64     `json:"company_id"`
+	EmployeeID         uuid.UUID `json:"employee_id"`
+	LeaveTypeID        uuid.UUID `json:"leave_type_id"`
+	LeaveTypeCode      string    `json:"leave_type_code"`
+	LeaveTypeName      string    `json:"leave_type_name"`
+	Description        *string   `json:"description,omitempty"`
+	IsPaid             bool      `json:"is_paid"`
+	RequiresDocument   bool      `json:"requires_document"`
+	MaxConsecutiveDays *int      `json:"max_consecutive_days,omitempty"`
+	IsRestricted       bool      `json:"is_restricted"`
+	PolicySource       string    `json:"policy_source"` // employee | designation | department | company | default
+	Year               int       `json:"year"`
+	Allocated          float64   `json:"allocated"`
+	Used               float64   `json:"used"`
+	Pending            float64   `json:"pending"`
+	Available          float64   `json:"available"`
+}
+
+type LeaveRequest struct {
+	RequestID     uuid.UUID  `json:"request_id"`
+	CompanyID     int64      `json:"company_id"`
+	EmployeeID    uuid.UUID  `json:"employee_id"`
+	EmployeeCode  string     `json:"employee_code,omitempty"`
+	EmployeeName  string     `json:"employee_name,omitempty"`
+	LeaveTypeID   uuid.UUID  `json:"leave_type_id"`
+	LeaveTypeCode string     `json:"leave_type_code,omitempty"`
+	LeaveTypeName string     `json:"leave_type_name,omitempty"`
+	StartDate     string     `json:"start_date"`
+	EndDate       string     `json:"end_date"`
+	TotalDays     float64    `json:"total_days"`
+	Reason        *string    `json:"reason,omitempty"`
+	AttachmentURL *string    `json:"attachment_url,omitempty"`
+	Status        string     `json:"status"`
+	ReviewedBy    *uuid.UUID `json:"reviewed_by,omitempty"`
+	ReviewedAt    *time.Time `json:"reviewed_at,omitempty"`
+	ReviewNote    *string    `json:"review_note,omitempty"`
+	CreatedAt     time.Time  `json:"created_at"`
+	UpdatedAt     time.Time  `json:"updated_at"`
+}
+
+type employeeMeta struct {
+	EmployeeID     uuid.UUID
+	UserID         *uuid.UUID
+	FullName       string
+	WorkLocationID *int64
+	DepartmentID   *uuid.UUID
+	DesignationID  *uuid.UUID
+}
+```
+
+#### `internal/hr/leave/dto.go`
+```go
+package leave
+
+import "github.com/google/uuid"
+
+type CreateLeaveTypeRequest struct {
+	Code               string  `json:"code"`
+	Name               string  `json:"name"`
+	Description        *string `json:"description,omitempty"`
+	IsPaid             *bool   `json:"is_paid,omitempty"`
+	AnnualQuota        float64 `json:"annual_quota"`
+	RequiresDocument   bool    `json:"requires_document,omitempty"`
+	MaxConsecutiveDays *int    `json:"max_consecutive_days,omitempty"`
+	IsRestricted       bool    `json:"is_restricted,omitempty"`
+}
+
+type UpdateLeaveTypeRequest struct {
+	Code               *string  `json:"code,omitempty"`
+	Name               *string  `json:"name,omitempty"`
+	Description        *string  `json:"description,omitempty"`
+	IsPaid             *bool    `json:"is_paid,omitempty"`
+	AnnualQuota        *float64 `json:"annual_quota,omitempty"`
+	RequiresDocument   *bool    `json:"requires_document,omitempty"`
+	MaxConsecutiveDays *int     `json:"max_consecutive_days,omitempty"`
+	ClearMaxDays       bool     `json:"clear_max_consecutive_days,omitempty"`
+	IsRestricted       *bool    `json:"is_restricted,omitempty"`
+	IsActive           *bool    `json:"is_active,omitempty"`
+}
+
+type UpsertPolicyRuleRequest struct {
+	LeaveTypeID   uuid.UUID  `json:"leave_type_id"`
+	ScopeType     string     `json:"scope_type"` // company | department | designation | employee
+	DepartmentID  *uuid.UUID `json:"department_id,omitempty"`
+	DesignationID *uuid.UUID `json:"designation_id,omitempty"`
+	EmployeeID    *uuid.UUID `json:"employee_id,omitempty"`
+	AnnualQuota   float64    `json:"annual_quota"`
+	IsEligible    *bool      `json:"is_eligible,omitempty"`
+	Notes         *string    `json:"notes,omitempty"`
+}
+
+type GrantEmployeeLeaveRequest struct {
+	EmployeeID  uuid.UUID `json:"employee_id"`
+	LeaveTypeID uuid.UUID `json:"leave_type_id"`
+	Days        float64   `json:"days"`
+	Year        int       `json:"year,omitempty"`
+	Notes       *string   `json:"notes,omitempty"`
+}
+
+type ApplyLeaveRequest struct {
+	EmployeeID    uuid.UUID `json:"employee_id"`
+	LeaveTypeID   uuid.UUID `json:"leave_type_id"`
+	StartDate     string    `json:"start_date"`
+	EndDate       string    `json:"end_date"`
+	Reason        string    `json:"reason"`
+	AttachmentURL string    `json:"attachment_url,omitempty"`
+}
+
+type ReviewLeaveRequest struct {
+	Approve bool   `json:"approve"`
+	Note    string `json:"note"`
+}
+
+type ListRequestsFilter struct {
+	EmployeeID *uuid.UUID
+	Status     string
+	Limit      int
+	Offset     int
+}
+
+type RequestMeta struct {
+	IPAddress string
+	UserAgent string
+}
+```
+
+#### `internal/hr/leave/repository.go`
+```go
+package leave
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/bhavikachhabra/mbison-hr-api/internal/db"
+)
+
+type Repository struct{}
+
+func NewRepository() *Repository { return &Repository{} }
+
+// ── Leave Types ──────────────────────────────────────────────────────────────
+
+const selectLeaveTypeCols = `
+	leave_type_id, company_id, code, name, description,
+	is_paid, annual_quota, requires_document, max_consecutive_days, is_restricted,
+	is_active, created_at
+`
+
+func (r *Repository) ListLeaveTypes(ctx context.Context, q db.DBTX, companyID int64, includeInactive bool) ([]LeaveType, error) {
+	where := "company_id = $1"
+	if !includeInactive {
+		where += " AND is_active = true"
+	}
+	rows, err := q.Query(ctx, `
+		SELECT `+selectLeaveTypeCols+`
+		FROM leave_types
+		WHERE `+where+`
+		ORDER BY is_active DESC, code ASC
+	`, companyID)
+	if err != nil {
+		return nil, fmt.Errorf("list leave_types: %w", err)
+	}
+	defer rows.Close()
+
+	out := []LeaveType{}
+	for rows.Next() {
+		lt, err := scanLeaveType(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *lt)
+	}
+	return out, rows.Err()
+}
+
+func (r *Repository) GetLeaveType(ctx context.Context, q db.DBTX, companyID int64, leaveTypeID uuid.UUID) (*LeaveType, error) {
+	row := q.QueryRow(ctx, `
+		SELECT `+selectLeaveTypeCols+`
+		FROM leave_types
+		WHERE company_id = $1 AND leave_type_id = $2
+	`, companyID, leaveTypeID)
+	return scanLeaveType(row)
+}
+
+func (r *Repository) InsertLeaveTypeInTx(ctx context.Context, tx pgx.Tx, lt LeaveType) (*LeaveType, error) {
+	row := tx.QueryRow(ctx, `
+		INSERT INTO leave_types (
+			company_id, code, name, description, is_paid, annual_quota,
+			requires_document, max_consecutive_days, is_restricted
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+		RETURNING `+selectLeaveTypeCols,
+		lt.CompanyID, lt.Code, lt.Name, lt.Description, lt.IsPaid, lt.AnnualQuota,
+		lt.RequiresDocument, lt.MaxConsecutiveDays, lt.IsRestricted,
+	)
+	created, err := scanLeaveType(row)
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			return nil, ErrLeaveTypeExists
+		}
+		return nil, fmt.Errorf("insert leave_type: %w", err)
+	}
+	return created, nil
+}
+
+func (r *Repository) UpdateLeaveTypeInTx(ctx context.Context, tx pgx.Tx, lt LeaveType) (*LeaveType, error) {
+	row := tx.QueryRow(ctx, `
+		UPDATE leave_types
+		SET code                 = $3,
+		    name                 = $4,
+		    description          = $5,
+		    is_paid              = $6,
+		    annual_quota         = $7,
+		    requires_document    = $8,
+		    max_consecutive_days = $9,
+		    is_restricted        = $10,
+		    is_active            = $11
+		WHERE company_id = $1 AND leave_type_id = $2
+		RETURNING `+selectLeaveTypeCols,
+		lt.CompanyID, lt.LeaveTypeID, lt.Code, lt.Name, lt.Description, lt.IsPaid, lt.AnnualQuota,
+		lt.RequiresDocument, lt.MaxConsecutiveDays, lt.IsRestricted, lt.IsActive,
+	)
+	updated, err := scanLeaveType(row)
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			return nil, ErrLeaveTypeExists
+		}
+		return nil, err
+	}
+	return updated, nil
+}
+
+func scanLeaveType(row interface{ Scan(...any) error }) (*LeaveType, error) {
+	var lt LeaveType
+	err := row.Scan(
+		&lt.LeaveTypeID, &lt.CompanyID, &lt.Code, &lt.Name, &lt.Description,
+		&lt.IsPaid, &lt.AnnualQuota, &lt.RequiresDocument, &lt.MaxConsecutiveDays, &lt.IsRestricted,
+		&lt.IsActive, &lt.CreatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrLeaveTypeNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &lt, nil
+}
+
+// ── Policy Rules (Company / Department / Designation / Employee) ─────────────
+
+func (r *Repository) ListPolicyRules(ctx context.Context, q db.DBTX, companyID int64, leaveTypeID *uuid.UUID) ([]LeavePolicyRule, error) {
+	where := []string{"lpr.company_id = $1", "lpr.is_active = true"}
+	args := []any{companyID}
+	if leaveTypeID != nil && *leaveTypeID != uuid.Nil {
+		where = append(where, "lpr.leave_type_id = $2")
+		args = append(args, *leaveTypeID)
+	}
+
+	rows, err := q.Query(ctx, `
+		SELECT lpr.rule_id, lpr.company_id, lpr.leave_type_id, lt.code, lt.name,
+		       lpr.scope_type, lpr.department_id, dept.name,
+		       lpr.designation_id, desig.name,
+		       lpr.employee_id, emp.full_name,
+		       lpr.annual_quota, lpr.is_eligible, lpr.notes, lpr.is_active, lpr.created_at, lpr.updated_at
+		FROM leave_policy_rules lpr
+		JOIN leave_types lt ON lt.leave_type_id = lpr.leave_type_id
+		LEFT JOIN hr_org_units dept ON dept.org_unit_id = lpr.department_id
+		LEFT JOIN hr_org_units desig ON desig.org_unit_id = lpr.designation_id
+		LEFT JOIN hr_employees emp ON emp.employee_id = lpr.employee_id
+		WHERE `+strings.Join(where, " AND ")+`
+		ORDER BY lt.code ASC,
+		         CASE lpr.scope_type WHEN 'employee' THEN 1 WHEN 'designation' THEN 2 WHEN 'department' THEN 3 ELSE 4 END,
+		         lpr.created_at DESC
+	`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list leave_policy_rules: %w", err)
+	}
+	defer rows.Close()
+
+	out := []LeavePolicyRule{}
+	for rows.Next() {
+		rule, err := scanPolicyRule(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *rule)
+	}
+	return out, rows.Err()
+}
+
+func (r *Repository) GetPolicyRule(ctx context.Context, q db.DBTX, companyID int64, ruleID uuid.UUID) (*LeavePolicyRule, error) {
+	row := q.QueryRow(ctx, `
+		SELECT lpr.rule_id, lpr.company_id, lpr.leave_type_id, lt.code, lt.name,
+		       lpr.scope_type, lpr.department_id, dept.name,
+		       lpr.designation_id, desig.name,
+		       lpr.employee_id, emp.full_name,
+		       lpr.annual_quota, lpr.is_eligible, lpr.notes, lpr.is_active, lpr.created_at, lpr.updated_at
+		FROM leave_policy_rules lpr
+		JOIN leave_types lt ON lt.leave_type_id = lpr.leave_type_id
+		LEFT JOIN hr_org_units dept ON dept.org_unit_id = lpr.department_id
+		LEFT JOIN hr_org_units desig ON desig.org_unit_id = lpr.designation_id
+		LEFT JOIN hr_employees emp ON emp.employee_id = lpr.employee_id
+		WHERE lpr.company_id = $1 AND lpr.rule_id = $2
+	`, companyID, ruleID)
+	return scanPolicyRule(row)
+}
+
+func (r *Repository) UpsertPolicyRuleInTx(ctx context.Context, tx pgx.Tx, in LeavePolicyRule) (*LeavePolicyRule, error) {
+	// Deactivate any existing active rule for the exact same scope target so upsert is clean across all 4 partial unique indexes
+	_, err := tx.Exec(ctx, `
+		UPDATE leave_policy_rules
+		SET is_active = false, updated_at = now()
+		WHERE company_id = $1
+		  AND leave_type_id = $2
+		  AND scope_type = $3
+		  AND is_active = true
+		  AND (department_id  IS NOT DISTINCT FROM $4)
+		  AND (designation_id IS NOT DISTINCT FROM $5)
+		  AND (employee_id    IS NOT DISTINCT FROM $6)
+	`, in.CompanyID, in.LeaveTypeID, in.ScopeType, in.DepartmentID, in.DesignationID, in.EmployeeID)
+	if err != nil {
+		return nil, err
+	}
+
+	var ruleID uuid.UUID
+	err = tx.QueryRow(ctx, `
+		INSERT INTO leave_policy_rules (
+			company_id, leave_type_id, scope_type, department_id, designation_id, employee_id,
+			annual_quota, is_eligible, notes, is_active
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,true)
+		RETURNING rule_id
+	`, in.CompanyID, in.LeaveTypeID, in.ScopeType, in.DepartmentID, in.DesignationID, in.EmployeeID,
+		in.AnnualQuota, in.IsEligible, in.Notes,
+	).Scan(&ruleID)
+	if err != nil {
+		return nil, err
+	}
+	return r.GetPolicyRule(ctx, tx, in.CompanyID, ruleID)
+}
+
+func (r *Repository) DeactivatePolicyRuleInTx(ctx context.Context, tx pgx.Tx, companyID int64, ruleID uuid.UUID) (*LeavePolicyRule, error) {
+	before, err := r.GetPolicyRule(ctx, tx, companyID, ruleID)
+	if err != nil {
+		return nil, err
+	}
+	_, err = tx.Exec(ctx, `
+		UPDATE leave_policy_rules SET is_active = false, updated_at = now()
+		WHERE company_id = $1 AND rule_id = $2
+	`, companyID, ruleID)
+	if err != nil {
+		return nil, err
+	}
+	return before, nil
+}
+
+func scanPolicyRule(row interface{ Scan(...any) error }) (*LeavePolicyRule, error) {
+	var r LeavePolicyRule
+	err := row.Scan(
+		&r.RuleID, &r.CompanyID, &r.LeaveTypeID, &r.LeaveTypeCode, &r.LeaveTypeName,
+		&r.ScopeType, &r.DepartmentID, &r.DepartmentName,
+		&r.DesignationID, &r.DesignationName,
+		&r.EmployeeID, &r.EmployeeName,
+		&r.AnnualQuota, &r.IsEligible, &r.Notes, &r.IsActive, &r.CreatedAt, &r.UpdatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrPolicyRuleNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &r, nil
+}
+
+// ── Employee Meta, Effective Policy Resolution & Balances ────────────────────
+
+func (r *Repository) GetEmployeeMeta(ctx context.Context, q db.DBTX, companyID int64, empID uuid.UUID) (*employeeMeta, error) {
+	var m employeeMeta
+	err := q.QueryRow(ctx, `
+		SELECT employee_id, user_id, full_name, work_location_id, department_id, designation_id
+		FROM hr_employees
+		WHERE company_id = $1 AND employee_id = $2 AND is_active = true
+	`, companyID, empID).Scan(&m.EmployeeID, &m.UserID, &m.FullName, &m.WorkLocationID, &m.DepartmentID, &m.DesignationID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrEmployeeNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &m, nil
+}
+
+func (r *Repository) GetEmployeeIDByUserID(ctx context.Context, q db.DBTX, companyID int64, userID uuid.UUID) (*uuid.UUID, error) {
+	var empID uuid.UUID
+	err := q.QueryRow(ctx, `
+		SELECT employee_id FROM hr_employees
+		WHERE company_id = $1 AND user_id = $2 AND is_active = true
+	`, companyID, userID).Scan(&empID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &empID, nil
+}
+
+func (r *Repository) ValidateOrgUnitInCompany(ctx context.Context, q db.DBTX, companyID int64, orgUnitID uuid.UUID, unitType string) (bool, error) {
+	var ok bool
+	err := q.QueryRow(ctx, `
+		SELECT EXISTS(SELECT 1 FROM hr_org_units WHERE company_id = $1 AND org_unit_id = $2 AND unit_type = $3 AND is_active = true)
+	`, companyID, orgUnitID, unitType).Scan(&ok)
+	return ok, err
+}
+
+// ResolveEffectivePolicy picks the highest-priority rule for (employee, leaveType):
+// employee > designation > department > company > leave_types default (if not restricted).
+func (r *Repository) ResolveEffectivePolicyInTx(
+	ctx context.Context,
+	q db.DBTX,
+	companyID int64,
+	emp *employeeMeta,
+	lt *LeaveType,
+) (quota float64, eligible bool, source string, err error) {
+	var (
+		ruleQuota    float64
+		ruleEligible bool
+		ruleScope    string
+	)
+	err = q.QueryRow(ctx, `
+		SELECT annual_quota, is_eligible, scope_type
+		FROM leave_policy_rules
+		WHERE company_id = $1
+		  AND leave_type_id = $2
+		  AND is_active = true
+		  AND (
+		      (scope_type = 'employee'    AND employee_id = $3) OR
+		      (scope_type = 'designation' AND designation_id = $4) OR
+		      (scope_type = 'department'  AND department_id = $5) OR
+		      (scope_type = 'company')
+		  )
+		ORDER BY CASE scope_type
+		    WHEN 'employee'    THEN 1
+		    WHEN 'designation' THEN 2
+		    WHEN 'department'  THEN 3
+		    ELSE 4
+		END ASC
+		LIMIT 1
+	`, companyID, lt.LeaveTypeID, emp.EmployeeID, emp.DesignationID, emp.DepartmentID).
+		Scan(&ruleQuota, &ruleEligible, &ruleScope)
+	if err == nil {
+		return ruleQuota, ruleEligible, ruleScope, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return 0, false, "", err
+	}
+	if lt.IsRestricted {
+		return 0, false, "restricted", nil
+	}
+	return lt.AnnualQuota, true, "default", nil
+}
+
+func (r *Repository) ListBalances(ctx context.Context, q db.DBTX, companyID int64, emp *employeeMeta, year int) ([]LeaveBalance, error) {
+	rows, err := q.Query(ctx, `
+		WITH matched_rule AS (
+			SELECT DISTINCT ON (lpr.leave_type_id)
+			       lpr.leave_type_id, lpr.annual_quota, lpr.is_eligible, lpr.scope_type
+			FROM leave_policy_rules lpr
+			WHERE lpr.company_id = $1
+			  AND lpr.is_active = true
+			  AND (
+			      (lpr.scope_type = 'employee'    AND lpr.employee_id = $2) OR
+			      (lpr.scope_type = 'designation' AND lpr.designation_id = $3) OR
+			      (lpr.scope_type = 'department'  AND lpr.department_id = $4) OR
+			      (lpr.scope_type = 'company')
+			  )
+			ORDER BY lpr.leave_type_id,
+			         CASE lpr.scope_type
+			             WHEN 'employee'    THEN 1
+			             WHEN 'designation' THEN 2
+			             WHEN 'department'  THEN 3
+			             ELSE 4
+			         END ASC
+		)
+		SELECT lt.company_id,
+		       $2::uuid AS employee_id,
+		       lt.leave_type_id,
+		       lt.code,
+		       lt.name,
+		       lt.description,
+		       lt.is_paid,
+		       lt.requires_document,
+		       lt.max_consecutive_days,
+		       lt.is_restricted,
+		       COALESCE(mr.scope_type, 'default') AS policy_source,
+		       $5::int AS year,
+		       COALESCE(lb.allocated, mr.annual_quota, lt.annual_quota) AS allocated,
+		       COALESCE(lb.used, 0)    AS used,
+		       COALESCE(lb.pending, 0) AS pending
+		FROM leave_types lt
+		LEFT JOIN matched_rule mr ON mr.leave_type_id = lt.leave_type_id
+		LEFT JOIN leave_balances lb
+		  ON lb.company_id = lt.company_id
+		 AND lb.leave_type_id = lt.leave_type_id
+		 AND lb.employee_id = $2
+		 AND lb.year = $5
+		WHERE lt.company_id = $1
+		  AND lt.is_active = true
+		  AND COALESCE(mr.is_eligible, NOT lt.is_restricted OR lb.allocated IS NOT NULL) = true
+		ORDER BY lt.code ASC
+	`, companyID, emp.EmployeeID, emp.DesignationID, emp.DepartmentID, year)
+	if err != nil {
+		return nil, fmt.Errorf("list leave_balances: %w", err)
+	}
+	defer rows.Close()
+
+	out := []LeaveBalance{}
+	for rows.Next() {
+		var b LeaveBalance
+		if err := rows.Scan(
+			&b.CompanyID, &b.EmployeeID, &b.LeaveTypeID, &b.LeaveTypeCode, &b.LeaveTypeName,
+			&b.Description, &b.IsPaid, &b.RequiresDocument, &b.MaxConsecutiveDays, &b.IsRestricted,
+			&b.PolicySource, &b.Year, &b.Allocated, &b.Used, &b.Pending,
+		); err != nil {
+			return nil, err
+		}
+		b.Available = b.Allocated - b.Used - b.Pending
+		out = append(out, b)
+	}
+	return out, rows.Err()
+}
+
+func (r *Repository) UpsertBalanceGrantInTx(ctx context.Context, tx pgx.Tx, companyID int64, empID, leaveTypeID uuid.UUID, year int, days float64) error {
+	_, err := tx.Exec(ctx, `
+		INSERT INTO leave_balances (company_id, employee_id, leave_type_id, year, allocated)
+		VALUES ($1, $2, $3, $4, $5)
+		ON CONFLICT (company_id, employee_id, leave_type_id, year) DO UPDATE SET
+			allocated  = EXCLUDED.allocated,
+			updated_at = now()
+	`, companyID, empID, leaveTypeID, year, days)
+	return err
+}
+
+func (r *Repository) EnsureAndLockBalanceInTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	companyID int64,
+	emp *employeeMeta,
+	lt *LeaveType,
+	year int,
+) (allocated, used, pending float64, err error) {
+	quota, eligible, _, err := r.ResolveEffectivePolicyInTx(ctx, tx, companyID, emp, lt)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+
+	// Check if an explicit balance row already exists (e.g. granted manually)
+	err = tx.QueryRow(ctx, `
+		SELECT allocated, used, pending
+		FROM leave_balances
+		WHERE company_id = $1 AND employee_id = $2 AND leave_type_id = $3 AND year = $4
+		FOR UPDATE
+	`, companyID, emp.EmployeeID, lt.LeaveTypeID, year).Scan(&allocated, &used, &pending)
+	if err == nil {
+		if !eligible && allocated <= 0 {
+			return 0, 0, 0, ErrNotEligibleForLeave
+		}
+		return allocated, used, pending, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return 0, 0, 0, err
+	}
+
+	if !eligible {
+		return 0, 0, 0, ErrNotEligibleForLeave
+	}
+
+	_, err = tx.Exec(ctx, `
+		INSERT INTO leave_balances (company_id, employee_id, leave_type_id, year, allocated)
+		VALUES ($1, $2, $3, $4, $5)
+		ON CONFLICT DO NOTHING
+	`, companyID, emp.EmployeeID, lt.LeaveTypeID, year, quota)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+
+	err = tx.QueryRow(ctx, `
+		SELECT allocated, used, pending
+		FROM leave_balances
+		WHERE company_id = $1 AND employee_id = $2 AND leave_type_id = $3 AND year = $4
+		FOR UPDATE
+	`, companyID, emp.EmployeeID, lt.LeaveTypeID, year).Scan(&allocated, &used, &pending)
+	return allocated, used, pending, err
+}
+
+func (r *Repository) HasOverlappingRequestInTx(ctx context.Context, tx pgx.Tx, companyID int64, empID uuid.UUID, startDate, endDate string) (bool, error) {
+	var overlap bool
+	err := tx.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM leave_requests
+			WHERE company_id = $1
+			  AND employee_id = $2
+			  AND status IN ('pending', 'approved')
+			  AND daterange(start_date, end_date, '[]') && daterange($3::date, $4::date, '[]')
+		)
+	`, companyID, empID, startDate, endDate).Scan(&overlap)
+	return overlap, err
+}
+
+func (r *Repository) AddPendingBalanceInTx(ctx context.Context, tx pgx.Tx, companyID int64, empID, leaveTypeID uuid.UUID, year int, delta float64) error {
+	_, err := tx.Exec(ctx, `
+		UPDATE leave_balances
+		SET pending = GREATEST(0, pending + $5), updated_at = now()
+		WHERE company_id = $1 AND employee_id = $2 AND leave_type_id = $3 AND year = $4
+	`, companyID, empID, leaveTypeID, year, delta)
+	return err
+}
+
+func (r *Repository) FinalizeBalanceOnReviewInTx(ctx context.Context, tx pgx.Tx, companyID int64, empID, leaveTypeID uuid.UUID, year int, days float64, approve bool) error {
+	if approve {
+		_, err := tx.Exec(ctx, `
+			UPDATE leave_balances
+			SET pending    = GREATEST(0, pending - $5),
+			    used       = used + $5,
+			    updated_at = now()
+			WHERE company_id = $1 AND employee_id = $2 AND leave_type_id = $3 AND year = $4
+		`, companyID, empID, leaveTypeID, year, days)
+		return err
+	}
+	_, err := tx.Exec(ctx, `
+		UPDATE leave_balances
+		SET pending    = GREATEST(0, pending - $5),
+		    updated_at = now()
+		WHERE company_id = $1 AND employee_id = $2 AND leave_type_id = $3 AND year = $4
+	`, companyID, empID, leaveTypeID, year, days)
+	return err
+}
+
+// ── Leave Requests ───────────────────────────────────────────────────────────
+
+func (r *Repository) InsertRequestInTx(ctx context.Context, tx pgx.Tx, companyID int64, empID, leaveTypeID uuid.UUID, startDate, endDate string, days float64, reason, attachmentURL *string) (*LeaveRequest, error) {
+	var reqID uuid.UUID
+	err := tx.QueryRow(ctx, `
+		INSERT INTO leave_requests (company_id, employee_id, leave_type_id, start_date, end_date, total_days, reason, attachment_url)
+		VALUES ($1,$2,$3,$4::date,$5::date,$6,$7,$8)
+		RETURNING request_id
+	`, companyID, empID, leaveTypeID, startDate, endDate, days, reason, attachmentURL).Scan(&reqID)
+	if err != nil {
+		return nil, err
+	}
+	return r.GetRequestByID(ctx, tx, companyID, reqID, false)
+}
+
+func (r *Repository) GetRequestByID(ctx context.Context, q db.DBTX, companyID int64, reqID uuid.UUID, forUpdate bool) (*LeaveRequest, error) {
+	lockSQL := ""
+	if forUpdate {
+		lockSQL = " FOR UPDATE OF lr"
+	}
+	row := q.QueryRow(ctx, `
+		SELECT lr.request_id, lr.company_id, lr.employee_id, e.employee_code, e.full_name,
+		       lr.leave_type_id, lt.code, lt.name,
+		       lr.start_date, lr.end_date, lr.total_days, lr.reason, lr.attachment_url, lr.status,
+		       lr.reviewed_by, lr.reviewed_at, lr.review_note, lr.created_at, lr.updated_at
+		FROM leave_requests lr
+		JOIN hr_employees e ON e.employee_id = lr.employee_id
+		JOIN leave_types lt ON lt.leave_type_id = lr.leave_type_id
+		WHERE lr.company_id = $1 AND lr.request_id = $2
+	`+lockSQL, companyID, reqID)
+	return scanLeaveRequest(row)
+}
+
+func (r *Repository) ListRequests(ctx context.Context, q db.DBTX, companyID int64, f ListRequestsFilter) ([]LeaveRequest, error) {
+	if f.Limit <= 0 || f.Limit > 200 {
+		f.Limit = 50
+	}
+	if f.Offset < 0 {
+		f.Offset = 0
+	}
+	where := []string{"lr.company_id = $1"}
+	args := []any{companyID}
+	idx := 2
+
+	if f.EmployeeID != nil {
+		where = append(where, fmt.Sprintf("lr.employee_id = $%d", idx))
+		args = append(args, *f.EmployeeID)
+		idx++
+	}
+	if f.Status != "" {
+		where = append(where, fmt.Sprintf("lr.status = $%d", idx))
+		args = append(args, f.Status)
+		idx++
+	}
+
+	args = append(args, f.Limit, f.Offset)
+	rows, err := q.Query(ctx, fmt.Sprintf(`
+		SELECT lr.request_id, lr.company_id, lr.employee_id, e.employee_code, e.full_name,
+		       lr.leave_type_id, lt.code, lt.name,
+		       lr.start_date, lr.end_date, lr.total_days, lr.reason, lr.attachment_url, lr.status,
+		       lr.reviewed_by, lr.reviewed_at, lr.review_note, lr.created_at, lr.updated_at
+		FROM leave_requests lr
+		JOIN hr_employees e ON e.employee_id = lr.employee_id
+		JOIN leave_types lt ON lt.leave_type_id = lr.leave_type_id
+		WHERE %s
+		ORDER BY lr.created_at DESC
+		LIMIT $%d OFFSET $%d
+	`, strings.Join(where, " AND "), idx, idx+1), args...)
+	if err != nil {
+		return nil, fmt.Errorf("list leave_requests: %w", err)
+	}
+	defer rows.Close()
+
+	out := []LeaveRequest{}
+	for rows.Next() {
+		lr, err := scanLeaveRequest(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *lr)
+	}
+	return out, rows.Err()
+}
+
+func (r *Repository) UpdateRequestStatusInTx(ctx context.Context, tx pgx.Tx, companyID int64, reqID, reviewerUserID uuid.UUID, status string, note *string) (*LeaveRequest, error) {
+	_, err := tx.Exec(ctx, `
+		UPDATE leave_requests
+		SET status      = $3,
+		    reviewed_by = $4,
+		    reviewed_at = now(),
+		    review_note = $5,
+		    updated_at  = now()
+		WHERE company_id = $1 AND request_id = $2
+	`, companyID, reqID, status, reviewerUserID, note)
+	if err != nil {
+		return nil, err
+	}
+	return r.GetRequestByID(ctx, tx, companyID, reqID, false)
+}
+
+func scanLeaveRequest(row interface{ Scan(...any) error }) (*LeaveRequest, error) {
+	var (
+		lr LeaveRequest
+		sd time.Time
+		ed time.Time
+	)
+	err := row.Scan(
+		&lr.RequestID, &lr.CompanyID, &lr.EmployeeID, &lr.EmployeeCode, &lr.EmployeeName,
+		&lr.LeaveTypeID, &lr.LeaveTypeCode, &lr.LeaveTypeName,
+		&sd, &ed, &lr.TotalDays, &lr.Reason, &lr.AttachmentURL, &lr.Status,
+		&lr.ReviewedBy, &lr.ReviewedAt, &lr.ReviewNote, &lr.CreatedAt, &lr.UpdatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrLeaveRequestNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	lr.StartDate = sd.Format("2006-01-02")
+	lr.EndDate = ed.Format("2006-01-02")
+	return &lr, nil
+}
+```
+
+#### `internal/hr/leave/service.go`
+```go
+package leave
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+
+	"github.com/bhavikachhabra/mbison-hr-api/internal/apperr"
+	"github.com/bhavikachhabra/mbison-hr-api/internal/audit"
+	"github.com/bhavikachhabra/mbison-hr-api/internal/auth"
+	"github.com/bhavikachhabra/mbison-hr-api/internal/db"
+	"github.com/bhavikachhabra/mbison-hr-api/internal/hr/notifications"
+)
+
+type Service struct {
+	db    *db.Client
+	repo  *Repository
+	audit *audit.Service
+	notif *notifications.Service
+}
+
+func NewService(dbClient *db.Client, auditSvc *audit.Service, notifSvc *notifications.Service) *Service {
+	return &Service{
+		db:    dbClient,
+		repo:  NewRepository(),
+		audit: auditSvc,
+		notif: notifSvc,
+	}
+}
+
+// ── Leave Types ──────────────────────────────────────────────────────────────
+
+func (s *Service) ListLeaveTypes(ctx context.Context, companyID int64, includeInactive bool) ([]LeaveType, error) {
+	items, err := s.repo.ListLeaveTypes(ctx, s.db.ReadDBTX(), companyID, includeInactive)
+	if err != nil {
+		return nil, apperr.Internal(err)
+	}
+	return items, nil
+}
+
+func (s *Service) CreateLeaveType(ctx context.Context, actor auth.Actor, req CreateLeaveTypeRequest, meta RequestMeta) (*LeaveType, error) {
+	code := strings.ToUpper(strings.TrimSpace(req.Code))
+	name := strings.TrimSpace(req.Name)
+	if code == "" || name == "" || req.AnnualQuota < 0 {
+		return nil, ErrInvalidLeaveTypeInput
+	}
+	if req.MaxConsecutiveDays != nil && *req.MaxConsecutiveDays < 1 {
+		return nil, ErrInvalidLeaveTypeInput
+	}
+	isPaid := true
+	if req.IsPaid != nil {
+		isPaid = *req.IsPaid
+	}
+
+	var created *LeaveType
+	err := s.db.WithTx(ctx, func(tx pgx.Tx) error {
+		var err error
+		created, err = s.repo.InsertLeaveTypeInTx(ctx, tx, LeaveType{
+			CompanyID:          actor.CompanyID,
+			Code:               code,
+			Name:               name,
+			Description:        trimOptStr(req.Description),
+			IsPaid:             isPaid,
+			AnnualQuota:        req.AnnualQuota,
+			RequiresDocument:   req.RequiresDocument,
+			MaxConsecutiveDays: req.MaxConsecutiveDays,
+			IsRestricted:       req.IsRestricted,
+		})
+		if err != nil {
+			return err
+		}
+		if s.audit != nil {
+			if err := s.audit.Log(ctx, tx, audit.Entry{
+				Action:     "hr.leave_type.create",
+				EntityType: "leave_type",
+				EntityID:   created.LeaveTypeID.String(),
+				CompanyID:  &actor.CompanyID,
+				Actor:      actor,
+				After:      audit.JSONOf(created),
+				DeviceID:   actor.DeviceID,
+				IPAddress:  meta.IPAddress,
+				UserAgent:  meta.UserAgent,
+			}); err != nil {
+				return apperr.Internal(err)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return created, nil
+}
+
+func (s *Service) UpdateLeaveType(ctx context.Context, actor auth.Actor, leaveTypeID uuid.UUID, req UpdateLeaveTypeRequest, meta RequestMeta) (*LeaveType, error) {
+	var updated *LeaveType
+	err := s.db.WithTx(ctx, func(tx pgx.Tx) error {
+		before, err := s.repo.GetLeaveType(ctx, tx, actor.CompanyID, leaveTypeID)
+		if err != nil {
+			return err
+		}
+
+		next := *before
+		if req.Code != nil {
+			c := strings.ToUpper(strings.TrimSpace(*req.Code))
+			if c == "" {
+				return ErrInvalidLeaveTypeInput
+			}
+			next.Code = c
+		}
+		if req.Name != nil {
+			n := strings.TrimSpace(*req.Name)
+			if n == "" {
+				return ErrInvalidLeaveTypeInput
+			}
+			next.Name = n
+		}
+		if req.Description != nil {
+			next.Description = trimOptStr(req.Description)
+		}
+		if req.IsPaid != nil {
+			next.IsPaid = *req.IsPaid
+		}
+		if req.AnnualQuota != nil {
+			if *req.AnnualQuota < 0 {
+				return ErrInvalidLeaveTypeInput
+			}
+			next.AnnualQuota = *req.AnnualQuota
+		}
+		if req.RequiresDocument != nil {
+			next.RequiresDocument = *req.RequiresDocument
+		}
+		if req.ClearMaxDays {
+			next.MaxConsecutiveDays = nil
+		} else if req.MaxConsecutiveDays != nil {
+			if *req.MaxConsecutiveDays < 1 {
+				return ErrInvalidLeaveTypeInput
+			}
+			next.MaxConsecutiveDays = req.MaxConsecutiveDays
+		}
+		if req.IsRestricted != nil {
+			next.IsRestricted = *req.IsRestricted
+		}
+		if req.IsActive != nil {
+			next.IsActive = *req.IsActive
+		}
+
+		updated, err = s.repo.UpdateLeaveTypeInTx(ctx, tx, next)
+		if err != nil {
+			return err
+		}
+
+		if s.audit != nil {
+			if err := s.audit.Log(ctx, tx, audit.Entry{
+				Action:     "hr.leave_type.update",
+				EntityType: "leave_type",
+				EntityID:   updated.LeaveTypeID.String(),
+				CompanyID:  &actor.CompanyID,
+				Actor:      actor,
+				Before:     audit.JSONOf(before),
+				After:      audit.JSONOf(updated),
+				DeviceID:   actor.DeviceID,
+				IPAddress:  meta.IPAddress,
+				UserAgent:  meta.UserAgent,
+			}); err != nil {
+				return apperr.Internal(err)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return updated, nil
+}
+
+// ── Policy Rules & Special Employee Leave Grants ─────────────────────────────
+
+func (s *Service) ListPolicyRules(ctx context.Context, companyID int64, leaveTypeID *uuid.UUID) ([]LeavePolicyRule, error) {
+	items, err := s.repo.ListPolicyRules(ctx, s.db.ReadDBTX(), companyID, leaveTypeID)
+	if err != nil {
+		return nil, apperr.Internal(err)
+	}
+	return items, nil
+}
+
+func (s *Service) UpsertPolicyRule(ctx context.Context, actor auth.Actor, req UpsertPolicyRuleRequest, meta RequestMeta) (*LeavePolicyRule, error) {
+	if req.LeaveTypeID == uuid.Nil || req.AnnualQuota < 0 {
+		return nil, ErrInvalidPolicyScope
+	}
+	scope := strings.TrimSpace(req.ScopeType)
+	switch scope {
+	case ScopeCompany:
+		req.DepartmentID, req.DesignationID, req.EmployeeID = nil, nil, nil
+	case ScopeDepartment:
+		if req.DepartmentID == nil || *req.DepartmentID == uuid.Nil {
+			return nil, ErrInvalidPolicyScope
+		}
+		req.DesignationID, req.EmployeeID = nil, nil
+	case ScopeDesignation:
+		if req.DesignationID == nil || *req.DesignationID == uuid.Nil {
+			return nil, ErrInvalidPolicyScope
+		}
+		req.DepartmentID, req.EmployeeID = nil, nil
+	case ScopeEmployee:
+		if req.EmployeeID == nil || *req.EmployeeID == uuid.Nil {
+			return nil, ErrInvalidPolicyScope
+		}
+		req.DepartmentID, req.DesignationID = nil, nil
+	default:
+		return nil, ErrInvalidPolicyScope
+	}
+
+	eligible := true
+	if req.IsEligible != nil {
+		eligible = *req.IsEligible
+	}
+
+	var saved *LeavePolicyRule
+	err := s.db.WithTx(ctx, func(tx pgx.Tx) error {
+		if _, err := s.repo.GetLeaveType(ctx, tx, actor.CompanyID, req.LeaveTypeID); err != nil {
+			return err
+		}
+		if req.DepartmentID != nil {
+			ok, err := s.repo.ValidateOrgUnitInCompany(ctx, tx, actor.CompanyID, *req.DepartmentID, "department")
+			if err != nil {
+				return apperr.Internal(err)
+			}
+			if !ok {
+				return ErrInvalidPolicyScope
+			}
+		}
+		if req.DesignationID != nil {
+			ok, err := s.repo.ValidateOrgUnitInCompany(ctx, tx, actor.CompanyID, *req.DesignationID, "designation")
+			if err != nil {
+				return apperr.Internal(err)
+			}
+			if !ok {
+				return ErrInvalidPolicyScope
+			}
+		}
+		if req.EmployeeID != nil {
+			if _, err := s.repo.GetEmployeeMeta(ctx, tx, actor.CompanyID, *req.EmployeeID); err != nil {
+				return err
+			}
+		}
+
+		var err error
+		saved, err = s.repo.UpsertPolicyRuleInTx(ctx, tx, LeavePolicyRule{
+			CompanyID:     actor.CompanyID,
+			LeaveTypeID:   req.LeaveTypeID,
+			ScopeType:     scope,
+			DepartmentID:  req.DepartmentID,
+			DesignationID: req.DesignationID,
+			EmployeeID:    req.EmployeeID,
+			AnnualQuota:   req.AnnualQuota,
+			IsEligible:    eligible,
+			Notes:         trimOptStr(req.Notes),
+		})
+		if err != nil {
+			return apperr.Internal(err)
+		}
+
+		if scope == ScopeEmployee && req.EmployeeID != nil && eligible {
+			if err := s.repo.UpsertBalanceGrantInTx(ctx, tx, actor.CompanyID, *req.EmployeeID, req.LeaveTypeID, time.Now().UTC().Year(), req.AnnualQuota); err != nil {
+				return apperr.Internal(err)
+			}
+		}
+
+		if s.audit != nil {
+			if err := s.audit.Log(ctx, tx, audit.Entry{
+				Action:     "hr.leave_policy.upsert",
+				EntityType: "leave_policy_rule",
+				EntityID:   saved.RuleID.String(),
+				CompanyID:  &actor.CompanyID,
+				Actor:      actor,
+				After:      audit.JSONOf(saved),
+				DeviceID:   actor.DeviceID,
+				IPAddress:  meta.IPAddress,
+				UserAgent:  meta.UserAgent,
+			}); err != nil {
+				return apperr.Internal(err)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return saved, nil
+}
+
+func (s *Service) DeletePolicyRule(ctx context.Context, actor auth.Actor, ruleID uuid.UUID, meta RequestMeta) error {
+	return s.db.WithTx(ctx, func(tx pgx.Tx) error {
+		before, err := s.repo.DeactivatePolicyRuleInTx(ctx, tx, actor.CompanyID, ruleID)
+		if err != nil {
+			return err
+		}
+		if s.audit != nil {
+			if err := s.audit.Log(ctx, tx, audit.Entry{
+				Action:     "hr.leave_policy.delete",
+				EntityType: "leave_policy_rule",
+				EntityID:   ruleID.String(),
+				CompanyID:  &actor.CompanyID,
+				Actor:      actor,
+				Before:     audit.JSONOf(before),
+				DeviceID:   actor.DeviceID,
+				IPAddress:  meta.IPAddress,
+				UserAgent:  meta.UserAgent,
+			}); err != nil {
+				return apperr.Internal(err)
+			}
+		}
+		return nil
+	})
+}
+
+func (s *Service) GrantEmployeeLeave(ctx context.Context, actor auth.Actor, req GrantEmployeeLeaveRequest, meta RequestMeta) (*LeavePolicyRule, error) {
+	if req.EmployeeID == uuid.Nil || req.LeaveTypeID == uuid.Nil || req.Days < 0 {
+		return nil, ErrInvalidPolicyScope
+	}
+	year := req.Year
+	if year <= 0 {
+		year = time.Now().UTC().Year()
+	}
+
+	var rule *LeavePolicyRule
+	err := s.db.WithTx(ctx, func(tx pgx.Tx) error {
+		emp, err := s.repo.GetEmployeeMeta(ctx, tx, actor.CompanyID, req.EmployeeID)
+		if err != nil {
+			return err
+		}
+		lt, err := s.repo.GetLeaveType(ctx, tx, actor.CompanyID, req.LeaveTypeID)
+		if err != nil {
+			return err
+		}
+
+		rule, err = s.repo.UpsertPolicyRuleInTx(ctx, tx, LeavePolicyRule{
+			CompanyID:   actor.CompanyID,
+			LeaveTypeID: req.LeaveTypeID,
+			ScopeType:   ScopeEmployee,
+			EmployeeID:  &req.EmployeeID,
+			AnnualQuota: req.Days,
+			IsEligible:  true,
+			Notes:       trimOptStr(req.Notes),
+		})
+		if err != nil {
+			return apperr.Internal(err)
+		}
+
+		if err := s.repo.UpsertBalanceGrantInTx(ctx, tx, actor.CompanyID, req.EmployeeID, req.LeaveTypeID, year, req.Days); err != nil {
+			return apperr.Internal(err)
+		}
+
+		if s.audit != nil {
+			if err := s.audit.Log(ctx, tx, audit.Entry{
+				Action:     "hr.leave.grant",
+				EntityType: "leave_balance",
+				EntityID:   fmt.Sprintf("%s:%s:%d", req.EmployeeID, req.LeaveTypeID, year),
+				CompanyID:  &actor.CompanyID,
+				Actor:      actor,
+				After:      audit.JSONOf(map[string]any{"employee_id": req.EmployeeID, "leave_type": lt.Code, "year": year, "days": req.Days, "notes": req.Notes}),
+				DeviceID:   actor.DeviceID,
+				IPAddress:  meta.IPAddress,
+				UserAgent:  meta.UserAgent,
+			}); err != nil {
+				return apperr.Internal(err)
+			}
+		}
+
+		if s.notif != nil && emp.UserID != nil {
+			_ = s.notif.NotifyUserInTx(
+				ctx, tx, actor.CompanyID, *emp.UserID,
+				notifications.TypeLeaveReviewed,
+				fmt.Sprintf("Special leave granted: %s", lt.Name),
+				fmt.Sprintf("You have been granted %.1f day(s) of %s for %d.", req.Days, lt.Name, year),
+				map[string]any{"leave_type_id": lt.LeaveTypeID, "days": req.Days, "year": year},
+			)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return rule, nil
+}
+
+// ── Balances & Requests ──────────────────────────────────────────────────────
+
+func (s *Service) GetBalances(ctx context.Context, actor auth.Actor, empID *uuid.UUID, year int) ([]LeaveBalance, error) {
+	if year <= 0 {
+		year = time.Now().UTC().Year()
+	}
+	targetEmpID, err := s.resolveScopedEmployeeID(ctx, actor, empID)
+	if err != nil {
+		return nil, err
+	}
+	emp, err := s.repo.GetEmployeeMeta(ctx, s.db.ReadDBTX(), actor.CompanyID, targetEmpID)
+	if err != nil {
+		return nil, err
+	}
+	items, err := s.repo.ListBalances(ctx, s.db.ReadDBTX(), actor.CompanyID, emp, year)
+	if err != nil {
+		return nil, apperr.Internal(err)
+	}
+	return items, nil
+}
+
+func (s *Service) ListRequests(ctx context.Context, actor auth.Actor, f ListRequestsFilter) ([]LeaveRequest, error) {
+	if !actor.Mask.Has(auth.PermLeaveView) {
+		ownEmpID, err := s.repo.GetEmployeeIDByUserID(ctx, s.db.ReadDBTX(), actor.CompanyID, actor.UserID)
+		if err != nil {
+			return nil, apperr.Internal(err)
+		}
+		if ownEmpID == nil {
+			return []LeaveRequest{}, nil
+		}
+		f.EmployeeID = ownEmpID
+	}
+	items, err := s.repo.ListRequests(ctx, s.db.ReadDBTX(), actor.CompanyID, f)
+	if err != nil {
+		return nil, apperr.Internal(err)
+	}
+	return items, nil
+}
+
+func (s *Service) Apply(ctx context.Context, actor auth.Actor, req ApplyLeaveRequest, meta RequestMeta) (*LeaveRequest, error) {
+	sd, err1 := time.Parse("2006-01-02", strings.TrimSpace(req.StartDate))
+	ed, err2 := time.Parse("2006-01-02", strings.TrimSpace(req.EndDate))
+	if err1 != nil || err2 != nil || ed.Before(sd) {
+		return nil, ErrInvalidDates
+	}
+	if sd.Year() != ed.Year() {
+		return nil, ErrCrossYearLeave
+	}
+	days := float64(int(ed.Sub(sd).Hours()/24) + 1)
+
+	var created *LeaveRequest
+	err := s.db.WithTx(ctx, func(tx pgx.Tx) error {
+		emp, err := s.repo.GetEmployeeMeta(ctx, tx, actor.CompanyID, req.EmployeeID)
+		if err != nil {
+			return err
+		}
+		if !actor.Mask.HasAny(auth.PermLeaveView|auth.PermLeaveApprove) &&
+			(emp.UserID == nil || *emp.UserID != actor.UserID) {
+			return ErrForbiddenSelfOnly
+		}
+
+		lt, err := s.repo.GetLeaveType(ctx, tx, actor.CompanyID, req.LeaveTypeID)
+		if err != nil {
+			return err
+		}
+		if !lt.IsActive {
+			return ErrLeaveTypeInactive
+		}
+		if lt.MaxConsecutiveDays != nil && days > float64(*lt.MaxConsecutiveDays) {
+			return ErrMaxConsecutiveDays
+		}
+
+		overlap, err := s.repo.HasOverlappingRequestInTx(ctx, tx, actor.CompanyID, req.EmployeeID, req.StartDate, req.EndDate)
+		if err != nil {
+			return apperr.Internal(err)
+		}
+		if overlap {
+			return ErrOverlappingLeave
+		}
+
+		allocated, used, pending, err := s.repo.EnsureAndLockBalanceInTx(ctx, tx, actor.CompanyID, emp, lt, sd.Year())
+		if err != nil {
+			return err
+		}
+		if (allocated - used - pending) < days {
+			return ErrInsufficientBalance
+		}
+
+		if err := s.repo.AddPendingBalanceInTx(ctx, tx, actor.CompanyID, req.EmployeeID, req.LeaveTypeID, sd.Year(), days); err != nil {
+			return apperr.Internal(err)
+		}
+
+		created, err = s.repo.InsertRequestInTx(
+			ctx, tx, actor.CompanyID, req.EmployeeID, req.LeaveTypeID,
+			req.StartDate, req.EndDate, days,
+			trimOptStr(&req.Reason), trimOptStr(&req.AttachmentURL),
+		)
+		if err != nil {
+			return apperr.Internal(err)
+		}
+
+		if s.audit != nil {
+			if err := s.audit.Log(ctx, tx, audit.Entry{
+				Action:     "hr.leave.apply",
+				EntityType: "leave_request",
+				EntityID:   created.RequestID.String(),
+				CompanyID:  &actor.CompanyID,
+				Actor:      actor,
+				After:      audit.JSONOf(created),
+				DeviceID:   actor.DeviceID,
+				IPAddress:  meta.IPAddress,
+				UserAgent:  meta.UserAgent,
+			}); err != nil {
+				return apperr.Internal(err)
+			}
+		}
+
+		if s.notif != nil {
+			_ = s.notif.NotifyUsersWithPermissionInTx(
+				ctx, tx, actor.CompanyID, emp.WorkLocationID,
+				[]string{"leave.approve"},
+				notifications.TypeLeaveApplied,
+				fmt.Sprintf("Leave request: %s", emp.FullName),
+				fmt.Sprintf("%s requested %.0f day(s) of %s (%s to %s).", emp.FullName, days, created.LeaveTypeName, created.StartDate, created.EndDate),
+				map[string]any{
+					"request_id":  created.RequestID,
+					"employee_id": created.EmployeeID,
+					"start_date":  created.StartDate,
+					"end_date":    created.EndDate,
+					"total_days":  created.TotalDays,
+				},
+			)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return created, nil
+}
+
+func (s *Service) Review(ctx context.Context, actor auth.Actor, reqID uuid.UUID, req ReviewLeaveRequest, meta RequestMeta) (*LeaveRequest, error) {
+	nextStatus := StatusRejected
+	actionName := "hr.leave.reject"
+	if req.Approve {
+		nextStatus = StatusApproved
+		actionName = "hr.leave.approve"
+	}
+
+	var updated *LeaveRequest
+	err := s.db.WithTx(ctx, func(tx pgx.Tx) error {
+		before, err := s.repo.GetRequestByID(ctx, tx, actor.CompanyID, reqID, true)
+		if err != nil {
+			return err
+		}
+		if before.Status != StatusPending {
+			return ErrAlreadyReviewed
+		}
+
+		sd, err := time.Parse("2006-01-02", before.StartDate)
+		if err != nil {
+			return apperr.Internal(err)
+		}
+		if err := s.repo.FinalizeBalanceOnReviewInTx(ctx, tx, actor.CompanyID, before.EmployeeID, before.LeaveTypeID, sd.Year(), before.TotalDays, req.Approve); err != nil {
+			return apperr.Internal(err)
+		}
+
+		updated, err = s.repo.UpdateRequestStatusInTx(ctx, tx, actor.CompanyID, reqID, actor.UserID, nextStatus, trimOptStr(&req.Note))
+		if err != nil {
+			return apperr.Internal(err)
+		}
+
+		if s.audit != nil {
+			if err := s.audit.Log(ctx, tx, audit.Entry{
+				Action:     actionName,
+				EntityType: "leave_request",
+				EntityID:   updated.RequestID.String(),
+				CompanyID:  &actor.CompanyID,
+				Actor:      actor,
+				Before:     audit.JSONOf(before),
+				After:      audit.JSONOf(updated),
+				DeviceID:   actor.DeviceID,
+				IPAddress:  meta.IPAddress,
+				UserAgent:  meta.UserAgent,
+			}); err != nil {
+				return apperr.Internal(err)
+			}
+		}
+
+		if s.notif != nil {
+			if emp, empErr := s.repo.GetEmployeeMeta(ctx, tx, actor.CompanyID, updated.EmployeeID); empErr == nil && emp.UserID != nil {
+				title := fmt.Sprintf("Leave %s: %s", nextStatus, updated.LeaveTypeName)
+				body := fmt.Sprintf("Your leave (%s to %s) was %s.", updated.StartDate, updated.EndDate, nextStatus)
+				_ = s.notif.NotifyUserInTx(
+					ctx, tx, actor.CompanyID, *emp.UserID,
+					notifications.TypeLeaveReviewed, title, body,
+					map[string]any{"request_id": updated.RequestID, "status": nextStatus},
+				)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return updated, nil
+}
+
+func (s *Service) Cancel(ctx context.Context, actor auth.Actor, reqID uuid.UUID, meta RequestMeta) (*LeaveRequest, error) {
+	var updated *LeaveRequest
+	err := s.db.WithTx(ctx, func(tx pgx.Tx) error {
+		before, err := s.repo.GetRequestByID(ctx, tx, actor.CompanyID, reqID, true)
+		if err != nil {
+			return err
+		}
+		if before.Status != StatusPending {
+			return ErrAlreadyReviewed
+		}
+
+		if !actor.Mask.Has(auth.PermLeaveApprove) {
+			emp, err := s.repo.GetEmployeeMeta(ctx, tx, actor.CompanyID, before.EmployeeID)
+			if err != nil {
+				return err
+			}
+			if emp.UserID == nil || *emp.UserID != actor.UserID {
+				return ErrForbiddenSelfOnly
+			}
+		}
+
+		sd, err := time.Parse("2006-01-02", before.StartDate)
+		if err != nil {
+			return apperr.Internal(err)
+		}
+		if err := s.repo.AddPendingBalanceInTx(ctx, tx, actor.CompanyID, before.EmployeeID, before.LeaveTypeID, sd.Year(), -before.TotalDays); err != nil {
+			return apperr.Internal(err)
+		}
+
+		note := "Cancelled"
+		updated, err = s.repo.UpdateRequestStatusInTx(ctx, tx, actor.CompanyID, reqID, actor.UserID, StatusCancelled, &note)
+		if err != nil {
+			return apperr.Internal(err)
+		}
+
+		if s.audit != nil {
+			if err := s.audit.Log(ctx, tx, audit.Entry{
+				Action:     "hr.leave.cancel",
+				EntityType: "leave_request",
+				EntityID:   updated.RequestID.String(),
+				CompanyID:  &actor.CompanyID,
+				Actor:      actor,
+				Before:     audit.JSONOf(before),
+				After:      audit.JSONOf(updated),
+				DeviceID:   actor.DeviceID,
+				IPAddress:  meta.IPAddress,
+				UserAgent:  meta.UserAgent,
+			}); err != nil {
+				return apperr.Internal(err)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return updated, nil
+}
+
+func (s *Service) resolveScopedEmployeeID(ctx context.Context, actor auth.Actor, requested *uuid.UUID) (uuid.UUID, error) {
+	if actor.Mask.Has(auth.PermLeaveView) && requested != nil && *requested != uuid.Nil {
+		return *requested, nil
+	}
+	own, err := s.repo.GetEmployeeIDByUserID(ctx, s.db.ReadDBTX(), actor.CompanyID, actor.UserID)
+	if err != nil {
+		return uuid.Nil, apperr.Internal(err)
+	}
+	if own != nil {
+		return *own, nil
+	}
+	if requested != nil && *requested != uuid.Nil && actor.Mask.Has(auth.PermLeaveView) {
+		return *requested, nil
+	}
+	return uuid.Nil, ErrEmployeeNotFound
+}
+
+func trimOptStr(s *string) *string {
+	if s == nil {
+		return nil
+	}
+	t := strings.TrimSpace(*s)
+	if t == "" {
+		return nil
+	}
+	return &t
+}
+```
+
+#### `internal/hr/leave/handler.go`
+```go
+package leave
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+
+	"github.com/bhavikachhabra/mbison-hr-api/internal/audit"
+	"github.com/bhavikachhabra/mbison-hr-api/internal/handler"
+)
+
+type Handler struct {
+	*handler.Base
+	svc *Service
+}
+
+func NewHandler(svc *Service) *Handler {
+	return &Handler{Base: &handler.Base{}, svc: svc}
+}
+
+func (h *Handler) ListTypes(w http.ResponseWriter, r *http.Request) {
+	actor := h.MustActor(r.Context())
+	includeInactive := false
+	if b := h.QueryBoolPtr(r, "include_inactive"); b != nil {
+		includeInactive = *b
+	}
+	items, err := h.svc.ListLeaveTypes(r.Context(), actor.CompanyID, includeInactive)
+	if err != nil {
+		h.Fail(w, err)
+		return
+	}
+	h.Success(w, items)
+}
+
+func (h *Handler) CreateType(w http.ResponseWriter, r *http.Request) {
+	var req CreateLeaveTypeRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		h.FailMsg(w, http.StatusBadRequest, "INVALID_BODY", "invalid JSON body")
+		return
+	}
+	actor := h.MustActor(r.Context())
+	res, err := h.svc.CreateLeaveType(r.Context(), actor, req, RequestMeta{
+		IPAddress: audit.ExtractIP(r),
+		UserAgent: r.UserAgent(),
+	})
+	if err != nil {
+		h.Fail(w, err)
+		return
+	}
+	h.Created(w, fmt.Sprintf("/api/v1/hr/leave/types/%s", res.LeaveTypeID), res)
+}
+
+func (h *Handler) UpdateType(w http.ResponseWriter, r *http.Request) {
+	id, ok := h.UUIDParam(w, r, "typeID")
+	if !ok {
+		return
+	}
+	var req UpdateLeaveTypeRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		h.FailMsg(w, http.StatusBadRequest, "INVALID_BODY", "invalid JSON body")
+		return
+	}
+	actor := h.MustActor(r.Context())
+	res, err := h.svc.UpdateLeaveType(r.Context(), actor, id, req, RequestMeta{
+		IPAddress: audit.ExtractIP(r),
+		UserAgent: r.UserAgent(),
+	})
+	if err != nil {
+		h.Fail(w, err)
+		return
+	}
+	h.Success(w, res)
+}
+
+func (h *Handler) ListPolicies(w http.ResponseWriter, r *http.Request) {
+	actor := h.MustActor(r.Context())
+	items, err := h.svc.ListPolicyRules(r.Context(), actor.CompanyID, h.QueryUUIDPtr(r, "leave_type_id"))
+	if err != nil {
+		h.Fail(w, err)
+		return
+	}
+	h.Success(w, items)
+}
+
+func (h *Handler) UpsertPolicy(w http.ResponseWriter, r *http.Request) {
+	var req UpsertPolicyRuleRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		h.FailMsg(w, http.StatusBadRequest, "INVALID_BODY", "invalid JSON body")
+		return
+	}
+	actor := h.MustActor(r.Context())
+	res, err := h.svc.UpsertPolicyRule(r.Context(), actor, req, RequestMeta{
+		IPAddress: audit.ExtractIP(r),
+		UserAgent: r.UserAgent(),
+	})
+	if err != nil {
+		h.Fail(w, err)
+		return
+	}
+	h.Created(w, fmt.Sprintf("/api/v1/hr/leave/policies/%s", res.RuleID), res)
+}
+
+func (h *Handler) DeletePolicy(w http.ResponseWriter, r *http.Request) {
+	id, ok := h.UUIDParam(w, r, "ruleID")
+	if !ok {
+		return
+	}
+	actor := h.MustActor(r.Context())
+	if err := h.svc.DeletePolicyRule(r.Context(), actor, id, RequestMeta{
+		IPAddress: audit.ExtractIP(r),
+		UserAgent: r.UserAgent(),
+	}); err != nil {
+		h.Fail(w, err)
+		return
+	}
+	h.Success(w, map[string]bool{"deleted": true})
+}
+
+func (h *Handler) GrantEmployeeLeave(w http.ResponseWriter, r *http.Request) {
+	var req GrantEmployeeLeaveRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		h.FailMsg(w, http.StatusBadRequest, "INVALID_BODY", "invalid JSON body")
+		return
+	}
+	actor := h.MustActor(r.Context())
+	res, err := h.svc.GrantEmployeeLeave(r.Context(), actor, req, RequestMeta{
+		IPAddress: audit.ExtractIP(r),
+		UserAgent: r.UserAgent(),
+	})
+	if err != nil {
+		h.Fail(w, err)
+		return
+	}
+	h.Success(w, res)
+}
+
+func (h *Handler) GetBalances(w http.ResponseWriter, r *http.Request) {
+	actor := h.MustActor(r.Context())
+	res, err := h.svc.GetBalances(r.Context(), actor, h.QueryUUIDPtr(r, "employee_id"), h.QueryInt(r, "year", 0))
+	if err != nil {
+		h.Fail(w, err)
+		return
+	}
+	h.Success(w, res)
+}
+
+func (h *Handler) ListRequests(w http.ResponseWriter, r *http.Request) {
+	actor := h.MustActor(r.Context())
+	f := ListRequestsFilter{
+		EmployeeID: h.QueryUUIDPtr(r, "employee_id"),
+		Status:     h.QueryString(r, "status", ""),
+		Limit:      h.QueryInt(r, "limit", 50),
+		Offset:     h.QueryInt(r, "offset", 0),
+	}
+	res, err := h.svc.ListRequests(r.Context(), actor, f)
+	if err != nil {
+		h.Fail(w, err)
+		return
+	}
+	h.Success(w, res)
+}
+
+func (h *Handler) Apply(w http.ResponseWriter, r *http.Request) {
+	var req ApplyLeaveRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		h.FailMsg(w, http.StatusBadRequest, "INVALID_BODY", "invalid JSON body")
+		return
+	}
+	actor := h.MustActor(r.Context())
+	res, err := h.svc.Apply(r.Context(), actor, req, RequestMeta{
+		IPAddress: audit.ExtractIP(r),
+		UserAgent: r.UserAgent(),
+	})
+	if err != nil {
+		h.Fail(w, err)
+		return
+	}
+	h.Created(w, fmt.Sprintf("/api/v1/hr/leave/requests/%s", res.RequestID), res)
+}
+
+func (h *Handler) Review(w http.ResponseWriter, r *http.Request) {
+	reqID, ok := h.UUIDParam(w, r, "requestID")
+	if !ok {
+		return
+	}
+	var body ReviewLeaveRequest
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		h.FailMsg(w, http.StatusBadRequest, "INVALID_BODY", "invalid JSON body")
+		return
+	}
+	actor := h.MustActor(r.Context())
+	res, err := h.svc.Review(r.Context(), actor, reqID, body, RequestMeta{
+		IPAddress: audit.ExtractIP(r),
+		UserAgent: r.UserAgent(),
+	})
+	if err != nil {
+		h.Fail(w, err)
+		return
+	}
+	h.Success(w, res)
+}
+
+func (h *Handler) Cancel(w http.ResponseWriter, r *http.Request) {
+	reqID, ok := h.UUIDParam(w, r, "requestID")
+	if !ok {
+		return
+	}
+	actor := h.MustActor(r.Context())
+	res, err := h.svc.Cancel(r.Context(), actor, reqID, RequestMeta{
+		IPAddress: audit.ExtractIP(r),
+		UserAgent: r.UserAgent(),
+	})
+	if err != nil {
+		h.Fail(w, err)
+		return
+	}
+	h.Success(w, res)
+}
+```
+
+#### `internal/hr/leave/routes.go`
+```go
+package leave
+
+import (
+	"github.com/go-chi/chi/v5"
+
+	"github.com/bhavikachhabra/mbison-hr-api/internal/auth"
+)
+
+func (h *Handler) RegisterRoutes(r chi.Router) {
+	r.With(auth.RequireAnyPermission(auth.PermLeaveSelfApply, auth.PermLeaveView, auth.PermLeavePolicyManage)).
+		Get("/leave/types", h.ListTypes)
+	r.With(auth.RequirePermission(auth.PermLeavePolicyManage)).
+		Post("/leave/types", h.CreateType)
+	r.With(auth.RequirePermission(auth.PermLeavePolicyManage)).
+		Patch("/leave/types/{typeID}", h.UpdateType)
+
+	r.With(auth.RequireAnyPermission(auth.PermLeaveView, auth.PermLeavePolicyManage)).
+		Get("/leave/policies", h.ListPolicies)
+	r.With(auth.RequirePermission(auth.PermLeavePolicyManage)).
+		Post("/leave/policies", h.UpsertPolicy)
+	r.With(auth.RequirePermission(auth.PermLeavePolicyManage)).
+		Delete("/leave/policies/{ruleID}", h.DeletePolicy)
+
+	r.With(auth.RequireAnyPermission(auth.PermLeavePolicyManage, auth.PermLeaveApprove)).
+		Post("/leave/grants", h.GrantEmployeeLeave)
+
+	r.With(auth.RequireAnyPermission(auth.PermLeaveSelfApply, auth.PermLeaveView)).
+		Get("/leave/balances", h.GetBalances)
+
+	r.With(auth.RequireAnyPermission(auth.PermLeaveSelfApply, auth.PermLeaveView)).
+		Get("/leave/requests", h.ListRequests)
+	r.With(auth.RequirePermission(auth.PermLeaveSelfApply)).
+		Post("/leave/requests", h.Apply)
+	r.With(auth.RequirePermission(auth.PermLeaveApprove)).
+		Post("/leave/requests/{requestID}/review", h.Review)
+	r.With(auth.RequireAnyPermission(auth.PermLeaveSelfApply, auth.PermLeaveApprove)).
+		Post("/leave/requests/{requestID}/cancel", h.Cancel)
+}
+```
+
+---
+
+### 3. Updated Frontend: `mbison-hr-web/src/app/leave/page.tsx`
+
+Adds:
+- **Leave Types** with `description`, `requires_document`, `max_consecutive_days`, `is_restricted` ("Grant / Policy Rule Only — e.g. Maternity Leave"), and **Edit**.
+- **Designation / Department / Company Policy Rules** (e.g. Stitching Workers = 6 CL, Supervisors = 12 CL).
+- **Special Leave Grant** (e.g. Grant Maternity Leave = 182 days to a specific employee with notes).
+- **Apply Leave & Live Eligible Balances** (shows only eligible leaves + policy source badge + notes).
+
+```tsx
+"use client";
+
+import { useEffect, useMemo, useState } from "react";
+import { AppShell } from "@/components/AppShell";
+import { apiFetch } from "@/lib/apiClient";
+
+interface LeaveTypeRow {
+  leave_type_id: string;
+  code: string;
+  name: string;
+  description?: string;
+  is_paid: boolean;
+  annual_quota: number;
+  requires_document: boolean;
+  max_consecutive_days?: number;
+  is_restricted: boolean;
+  is_active: boolean;
+}
+
+interface PolicyRuleRow {
+  rule_id: string;
+  leave_type_id: string;
+  leave_type_code?: string;
+  leave_type_name?: string;
+  scope_type: "company" | "department" | "designation" | "employee";
+  department_id?: string;
+  department_name?: string;
+  designation_id?: string;
+  designation_name?: string;
+  employee_id?: string;
+  employee_name?: string;
+  annual_quota: number;
+  is_eligible: boolean;
+  notes?: string;
+}
+
+interface EmployeeOption {
+  employee_id: string;
+  employee_code: string;
+  full_name: string;
+}
+
+interface OrgUnitOption {
+  org_unit_id: string;
+  unit_type: string;
+  name: string;
+}
+
+interface LeaveBalanceRow {
+  leave_type_id: string;
+  leave_type_code: string;
+  leave_type_name: string;
+  description?: string;
+  is_paid: boolean;
+  requires_document: boolean;
+  max_consecutive_days?: number;
+  policy_source: string;
+  year: number;
+  allocated: number;
+  used: number;
+  pending: number;
+  available: number;
+}
+
+interface LeaveRequestRow {
+  request_id: string;
+  employee_id: string;
+  employee_code?: string;
+  employee_name?: string;
+  leave_type_code?: string;
+  leave_type_name?: string;
+  start_date: string;
+  end_date: string;
+  total_days: number;
+  reason?: string;
+  attachment_url?: string;
+  status: "pending" | "approved" | "rejected" | "cancelled";
+}
+
+export default function LeavePage() {
+  const [msg, setMsg] = useState("");
+  const [errMsg, setErrMsg] = useState("");
+
+  const [leaveTypes, setLeaveTypes] = useState<LeaveTypeRow[]>([]);
+  const [policies, setPolicies] = useState<PolicyRuleRow[]>([]);
+  const [employees, setEmployees] = useState<EmployeeOption[]>([]);
+  const [orgUnits, setOrgUnits] = useState<OrgUnitOption[]>([]);
+  const [requests, setRequests] = useState<LeaveRequestRow[]>([]);
+  const [balances, setBalances] = useState<LeaveBalanceRow[]>([]);
+  const [statusFilter, setStatusFilter] = useState("");
+
+  // Create Leave Type
+  const [code, setCode] = useState("CL");
+  const [name, setName] = useState("Casual Leave");
+  const [quota, setQuota] = useState(12);
+  const [description, setDescription] = useState("");
+  const [maxConsec, setMaxConsec] = useState("");
+  const [isPaid, setIsPaid] = useState(true);
+  const [requiresDoc, setRequiresDoc] = useState(false);
+  const [isRestricted, setIsRestricted] = useState(false);
+
+  // Edit Leave Type
+  const [editingType, setEditingType] = useState<LeaveTypeRow | null>(null);
+  const [editCode, setEditCode] = useState("");
+  const [editName, setEditName] = useState("");
+  const [editDesc, setEditDesc] = useState("");
+  const [editQuota, setEditQuota] = useState(12);
+  const [editMaxConsec, setEditMaxConsec] = useState("");
+  const [editPaid, setEditPaid] = useState(true);
+  const [editReqDoc, setEditReqDoc] = useState(false);
+  const [editRestricted, setEditRestricted] = useState(false);
+  const [editActive, setEditActive] = useState(true);
+
+  // Policy Rule Form (Designation / Department / Company / Employee)
+  const [ruleLeaveTypeID, setRuleLeaveTypeID] = useState("");
+  const [ruleScope, setRuleScope] = useState<"designation" | "department" | "company" | "employee">("designation");
+  const [ruleTargetID, setRuleTargetID] = useState("");
+  const [ruleQuota, setRuleQuota] = useState(6);
+  const [ruleEligible, setRuleEligible] = useState(true);
+  const [ruleNotes, setRuleNotes] = useState("");
+
+  // Special Employee Leave Grant (e.g., Maternity Leave)
+  const [grantEmpID, setGrantEmpID] = useState("");
+  const [grantTypeID, setGrantTypeID] = useState("");
+  const [grantDays, setGrantDays] = useState(182);
+  const [grantNotes, setGrantNotes] = useState("Maternity leave allocation as per policy");
+
+  // Apply Leave
+  const [empID, setEmpID] = useState("");
+  const [leaveTypeID, setLeaveTypeID] = useState("");
+  const [startDate, setStartDate] = useState(new Date().toISOString().slice(0, 10));
+  const [endDate, setEndDate] = useState(new Date().toISOString().slice(0, 10));
+  const [reason, setReason] = useState("Personal");
+  const [attachmentURL, setAttachmentURL] = useState("");
+
+  const departments = useMemo(() => orgUnits.filter((u) => u.unit_type === "department"), [orgUnits]);
+  const designations = useMemo(() => orgUnits.filter((u) => u.unit_type === "designation"), [orgUnits]);
+
+  const load = async (filter = statusFilter) => {
+    try {
+      const reqQs = filter ? `?status=${encodeURIComponent(filter)}` : "";
+      const [types, rules, emps, units, reqs] = await Promise.all([
+        apiFetch<LeaveTypeRow[]>("/api/v1/hr/leave/types?include_inactive=true"),
+        apiFetch<PolicyRuleRow[]>("/api/v1/hr/leave/policies"),
+        apiFetch<EmployeeOption[]>("/api/v1/hr/employees?active_only=true"),
+        apiFetch<OrgUnitOption[]>("/api/v1/hr/org-units"),
+        apiFetch<LeaveRequestRow[]>(`/api/v1/hr/leave/requests${reqQs}`),
+      ]);
+      setLeaveTypes(types || []);
+      setPolicies(rules || []);
+      setEmployees(emps || []);
+      setOrgUnits(units || []);
+      setRequests(reqs || []);
+
+      const activeTypes = (types || []).filter((t) => t.is_active);
+      if (!ruleLeaveTypeID && activeTypes.length) setRuleLeaveTypeID(activeTypes[0].leave_type_id);
+      if (!grantTypeID && activeTypes.length) setGrantTypeID(activeTypes[0].leave_type_id);
+      if (!leaveTypeID && activeTypes.length) setLeaveTypeID(activeTypes[0].leave_type_id);
+      if (!empID && emps?.length) setEmpID(emps[0].employee_id);
+      if (!grantEmpID && emps?.length) setGrantEmpID(emps[0].employee_id);
+    } catch (e: any) {
+      setErrMsg(e.message || "Failed to load leave data");
+    }
+  };
+
+  const loadBalances = async (targetEmpID: string) => {
+    if (!targetEmpID) {
+      setBalances([]);
+      return;
+    }
+    try {
+      const year = new Date(startDate || Date.now()).getFullYear();
+      const b = await apiFetch<LeaveBalanceRow[]>(
+        `/api/v1/hr/leave/balances?employee_id=${encodeURIComponent(targetEmpID)}&year=${year}`
+      );
+      setBalances(b || []);
+      if (b?.length && !b.some((x) => x.leave_type_id === leaveTypeID)) {
+        setLeaveTypeID(b[0].leave_type_id);
+      }
+    } catch {
+      setBalances([]);
+    }
+  };
+
+  useEffect(() => {
+    load(statusFilter);
+  }, [statusFilter]);
+
+  useEffect(() => {
+    if (empID) loadBalances(empID);
+  }, [empID]);
+
+  const createType = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setMsg("");
+    setErrMsg("");
+    try {
+      const res = await apiFetch<LeaveTypeRow>("/api/v1/hr/leave/types", {
+        method: "POST",
+        body: JSON.stringify({
+          code,
+          name,
+          description: description || undefined,
+          is_paid: isPaid,
+          annual_quota: Number(quota),
+          requires_document: requiresDoc,
+          max_consecutive_days: maxConsec ? Number(maxConsec) : undefined,
+          is_restricted: isRestricted,
+        }),
+      });
+      setDescription("");
+      setMaxConsec("");
+      await load();
+      if (empID) await loadBalances(empID);
+      setMsg(`Leave Type "${res.code}" created.`);
+    } catch (e: any) {
+      setErrMsg(e.message);
+    }
+  };
+
+  const startEditType = (t: LeaveTypeRow) => {
+    setEditingType(t);
+    setEditCode(t.code);
+    setEditName(t.name);
+    setEditDesc(t.description || "");
+    setEditQuota(t.annual_quota);
+    setEditMaxConsec(t.max_consecutive_days ? String(t.max_consecutive_days) : "");
+    setEditPaid(t.is_paid);
+    setEditReqDoc(t.requires_document);
+    setEditRestricted(t.is_restricted);
+    setEditActive(t.is_active);
+  };
+
+  const saveEditType = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingType) return;
+    setMsg("");
+    setErrMsg("");
+    try {
+      await apiFetch(`/api/v1/hr/leave/types/${editingType.leave_type_id}`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          code: editCode,
+          name: editName,
+          description: editDesc,
+          annual_quota: Number(editQuota),
+          max_consecutive_days: editMaxConsec ? Number(editMaxConsec) : undefined,
+          clear_max_consecutive_days: !editMaxConsec,
+          is_paid: editPaid,
+          requires_document: editReqDoc,
+          is_restricted: editRestricted,
+          is_active: editActive,
+        }),
+      });
+      setEditingType(null);
+      await load();
+      if (empID) await loadBalances(empID);
+      setMsg("Leave Type updated.");
+    } catch (e: any) {
+      setErrMsg(e.message);
+    }
+  };
+
+  const savePolicyRule = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setMsg("");
+    setErrMsg("");
+    try {
+      await apiFetch("/api/v1/hr/leave/policies", {
+        method: "POST",
+        body: JSON.stringify({
+          leave_type_id: ruleLeaveTypeID,
+          scope_type: ruleScope,
+          department_id: ruleScope === "department" ? ruleTargetID : undefined,
+          designation_id: ruleScope === "designation" ? ruleTargetID : undefined,
+          employee_id: ruleScope === "employee" ? ruleTargetID : undefined,
+          annual_quota: Number(ruleQuota),
+          is_eligible: ruleEligible,
+          notes: ruleNotes || undefined,
+        }),
+      });
+      setRuleNotes("");
+      await load();
+      if (empID) await loadBalances(empID);
+      setMsg("Leave policy rule saved.");
+    } catch (e: any) {
+      setErrMsg(e.message);
+    }
+  };
+
+  const deletePolicyRule = async (ruleID: string) => {
+    setMsg("");
+    setErrMsg("");
+    try {
+      await apiFetch(`/api/v1/hr/leave/policies/${ruleID}`, { method: "DELETE" });
+      await load();
+      if (empID) await loadBalances(empID);
+      setMsg("Policy rule removed.");
+    } catch (e: any) {
+      setErrMsg(e.message);
+    }
+  };
+
+  const grantSpecialLeave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setMsg("");
+    setErrMsg("");
+    try {
+      await apiFetch("/api/v1/hr/leave/grants", {
+        method: "POST",
+        body: JSON.stringify({
+          employee_id: grantEmpID,
+          leave_type_id: grantTypeID,
+          days: Number(grantDays),
+          notes: grantNotes || undefined,
+        }),
+      });
+      await load();
+      if (empID) await loadBalances(empID);
+      setMsg("Special leave granted to employee.");
+    } catch (e: any) {
+      setErrMsg(e.message);
+    }
+  };
+
+  const applyLeave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setMsg("");
+    setErrMsg("");
+    try {
+      await apiFetch<LeaveRequestRow>("/api/v1/hr/leave/requests", {
+        method: "POST",
+        body: JSON.stringify({
+          employee_id: empID,
+          leave_type_id: leaveTypeID,
+          start_date: startDate,
+          end_date: endDate,
+          reason,
+          attachment_url: attachmentURL || undefined,
+        }),
+      });
+      setAttachmentURL("");
+      await load();
+      await loadBalances(empID);
+      setMsg("Leave request submitted.");
+    } catch (e: any) {
+      setErrMsg(e.message);
+    }
+  };
+
+  const reviewLeave = async (requestID: string, approve: boolean) => {
+    setMsg("");
+    setErrMsg("");
+    try {
+      await apiFetch(`/api/v1/hr/leave/requests/${requestID}/review`, {
+        method: "POST",
+        body: JSON.stringify({ approve, note: approve ? "Approved" : "Rejected" }),
+      });
+      await load();
+      if (empID) await loadBalances(empID);
+      setMsg(approve ? "Leave approved!" : "Leave rejected!");
+    } catch (e: any) {
+      setErrMsg(e.message);
+    }
+  };
+
+  const cancelLeave = async (requestID: string) => {
+    setMsg("");
+    setErrMsg("");
+    try {
+      await apiFetch(`/api/v1/hr/leave/requests/${requestID}/cancel`, { method: "POST" });
+      await load();
+      if (empID) await loadBalances(empID);
+      setMsg("Leave request cancelled.");
+    } catch (e: any) {
+      setErrMsg(e.message);
+    }
+  };
+
+  const activeLeaveTypes = leaveTypes.filter((t) => t.is_active);
+  const selectedBalance = balances.find((b) => b.leave_type_id === leaveTypeID);
+
+  return (
+    <AppShell>
+      <h1 className="text-2xl font-bold text-slate-900">Leave Management &amp; Policies</h1>
+      {msg && <div className="mt-3 rounded-lg bg-indigo-50 p-3 text-sm text-indigo-800">{msg}</div>}
+      {errMsg && <div className="mt-3 rounded-lg bg-red-50 p-3 text-sm text-red-700">{errMsg}</div>}
+
+      <div className="mt-6 grid gap-6 lg:grid-cols-2">
+        {/* 1. Leave Types */}
+        <section className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
+          <h2 className="text-lg font-semibold">1. Leave Types (e.g. CL, SL, Maternity)</h2>
+          <form onSubmit={createType} className="space-y-3">
+            <div className="grid grid-cols-3 gap-2">
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-600">Code</label>
+                <input
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                  value={code}
+                  onChange={(e) => setCode(e.target.value)}
+                  placeholder="CL / ML"
+                  required
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-600">Name</label>
+                <input
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder="Casual Leave"
+                  required
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-600">Default Quota</label>
+                <input
+                  type="number"
+                  min={0}
+                  step="0.5"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                  value={quota}
+                  onChange={(e) => setQuota(Number(e.target.value))}
+                />
+              </div>
+            </div>
+            <div className="grid grid-cols-3 gap-2">
+              <div className="col-span-2">
+                <label className="mb-1 block text-xs font-medium text-slate-600">Policy Details / Rules</label>
+                <input
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                  value={description}
+                  onChange={(e) => setDescription(e.target.value)}
+                  placeholder="e.g. Requires medical cert if >3 days"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-600">Max Days / Request</label>
+                <input
+                  type="number"
+                  min={1}
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                  value={maxConsec}
+                  onChange={(e) => setMaxConsec(e.target.value)}
+                  placeholder="Optional"
+                />
+              </div>
+            </div>
+            <div className="flex flex-wrap gap-4 text-xs text-slate-700">
+              <label className="flex items-center gap-1.5">
+                <input type="checkbox" checked={isPaid} onChange={(e) => setIsPaid(e.target.checked)} />
+                Paid leave
+              </label>
+              <label className="flex items-center gap-1.5">
+                <input type="checkbox" checked={requiresDoc} onChange={(e) => setRequiresDoc(e.target.checked)} />
+                Requires document
+              </label>
+              <label className="flex items-center gap-1.5">
+                <input type="checkbox" checked={isRestricted} onChange={(e) => setIsRestricted(e.target.checked)} />
+                Restricted (grant/policy-only, e.g. Maternity)
+              </label>
+            </div>
+            <button className="w-full rounded-lg bg-indigo-600 py-2 text-sm font-semibold text-white hover:bg-indigo-700">
+              Create Leave Type
+            </button>
+          </form>
+
+          <div className="divide-y divide-slate-100 pt-2">
+            {leaveTypes.map((t) => (
+              <div key={t.leave_type_id} className="py-2.5 text-sm">
+                {editingType?.leave_type_id === t.leave_type_id ? (
+                  <form onSubmit={saveEditType} className="space-y-2 rounded-lg bg-slate-50 p-3">
+                    <div className="grid grid-cols-3 gap-2">
+                      <input className="rounded border border-slate-300 bg-white px-2 py-1 text-sm" value={editCode} onChange={(e) => setEditCode(e.target.value)} required />
+                      <input className="rounded border border-slate-300 bg-white px-2 py-1 text-sm" value={editName} onChange={(e) => setEditName(e.target.value)} required />
+                      <input type="number" min={0} step="0.5" className="rounded border border-slate-300 bg-white px-2 py-1 text-sm" value={editQuota} onChange={(e) => setEditQuota(Number(e.target.value))} />
+                    </div>
+                    <div className="grid grid-cols-3 gap-2">
+                      <input className="col-span-2 rounded border border-slate-300 bg-white px-2 py-1 text-sm" value={editDesc} onChange={(e) => setEditDesc(e.target.value)} placeholder="Policy details" />
+                      <input type="number" min={1} className="rounded border border-slate-300 bg-white px-2 py-1 text-sm" value={editMaxConsec} onChange={(e) => setEditMaxConsec(e.target.value)} placeholder="Max days" />
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div className="flex flex-wrap gap-3">
+                        <label className="flex items-center gap-1"><input type="checkbox" checked={editPaid} onChange={(e) => setEditPaid(e.target.checked)} />Paid</label>
+                        <label className="flex items-center gap-1"><input type="checkbox" checked={editReqDoc} onChange={(e) => setEditReqDoc(e.target.checked)} />Doc</label>
+                        <label className="flex items-center gap-1"><input type="checkbox" checked={editRestricted} onChange={(e) => setEditRestricted(e.target.checked)} />Restricted</label>
+                        <label className="flex items-center gap-1"><input type="checkbox" checked={editActive} onChange={(e) => setEditActive(e.target.checked)} />Active</label>
+                      </div>
+                      <div className="flex gap-2">
+                        <button className="rounded bg-indigo-600 px-2.5 py-1 text-xs font-semibold text-white">Save</button>
+                        <button type="button" onClick={() => setEditingType(null)} className="rounded border border-slate-300 bg-white px-2.5 py-1 text-xs">Cancel</button>
+                      </div>
+                    </div>
+                  </form>
+                ) : (
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <span className="rounded bg-slate-100 px-1.5 py-0.5 text-xs font-semibold">{t.code}</span>{" "}
+                      <span className="font-medium text-slate-900">{t.name}</span>{" "}
+                      <span className="text-xs text-slate-500">
+                        • {t.annual_quota}/yr • {t.is_paid ? "Paid" : "Unpaid"}
+                        {t.max_consecutive_days ? ` • Max ${t.max_consecutive_days}d` : ""}
+                      </span>
+                      {t.is_restricted && (
+                        <span className="ml-2 rounded bg-purple-100 px-1.5 py-0.5 text-[10px] font-medium text-purple-800">
+                          Restricted
+                        </span>
+                      )}
+                      {t.requires_document && (
+                        <span className="ml-1 rounded bg-sky-100 px-1.5 py-0.5 text-[10px] font-medium text-sky-800">
+                          Doc req
+                        </span>
+                      )}
+                      {!t.is_active && (
+                        <span className="ml-1 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] text-amber-800">Inactive</span>
+                      )}
+                      {t.description && <div className="text-xs text-slate-500 mt-0.5">{t.description}</div>}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => startEditType(t)}
+                      className="rounded border border-slate-300 px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                    >
+                      Edit
+                    </button>
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        </section>
+
+        {/* 2. Apply Leave + Eligible Balances */}
+        <section className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
+          <h2 className="text-lg font-semibold">2. Apply Leave</h2>
+          <form onSubmit={applyLeave} className="space-y-3">
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-600">Employee</label>
+              <select
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                value={empID}
+                onChange={(e) => setEmpID(e.target.value)}
+                required
+              >
+                <option value="">Select Employee</option>
+                {employees.map((emp) => (
+                  <option key={emp.employee_id} value={emp.employee_id}>
+                    {emp.employee_code} — {emp.full_name}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-600">Eligible Leave Type</label>
+              <select
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                value={leaveTypeID}
+                onChange={(e) => setLeaveTypeID(e.target.value)}
+                required
+              >
+                <option value="">Select Leave Type</option>
+                {(balances.length > 0 ? balances : activeLeaveTypes).map((b: any) => (
+                  <option key={b.leave_type_id} value={b.leave_type_id}>
+                    {"leave_type_code" in b
+                      ? `${b.leave_type_code} — ${b.leave_type_name} (Avail: ${b.available} • ${b.policy_source})`
+                      : `${b.code} — ${b.name}`}
+                  </option>
+                ))}
+              </select>
+              {selectedBalance?.description && (
+                <p className="mt-1 text-xs text-slate-500">Policy: {selectedBalance.description}</p>
+              )}
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-600">Start Date</label>
+                <input type="date" className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" value={startDate} onChange={(e) => setStartDate(e.target.value)} />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-600">End Date</label>
+                <input type="date" className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" value={endDate} onChange={(e) => setEndDate(e.target.value)} />
+              </div>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-600">Reason</label>
+                <input className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" value={reason} onChange={(e) => setReason(e.target.value)} placeholder="Reason" />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-600">
+                  Document / Note URL {selectedBalance?.requires_document ? "(recommended)" : "(optional)"}
+                </label>
+                <input className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" value={attachmentURL} onChange={(e) => setAttachmentURL(e.target.value)} placeholder="https://..." />
+              </div>
+            </div>
+            <button className="w-full rounded-lg bg-indigo-600 py-2 text-sm font-semibold text-white hover:bg-indigo-700">
+              Submit Leave Request
+            </button>
+          </form>
+
+          {balances.length > 0 && (
+            <div className="rounded-lg bg-slate-50 p-3">
+              <div className="text-xs font-semibold uppercase text-slate-500 mb-2">Eligible Leave Balances</div>
+              <div className="grid grid-cols-2 gap-2 text-xs">
+                {balances.map((b) => (
+                  <div key={b.leave_type_id} className="rounded border border-slate-200 bg-white p-2">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-slate-800">{b.leave_type_code} • {b.leave_type_name}</span>
+                      <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] capitalize text-slate-600">
+                        {b.policy_source}
+                      </span>
+                    </div>
+                    <div className="text-slate-600 mt-0.5">
+                      Avail: <b>{b.available}</b> / {b.allocated} (Used: {b.used}, Pend: {b.pending})
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </section>
+      </div>
+
+      {/* 3. Scoped Policies (Designation / Department) + 4. Special Employee Grants */}
+      <div className="mt-6 grid gap-6 lg:grid-cols-2">
+        <section className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
+          <h2 className="text-lg font-semibold">3. Leave Rules by Designation / Department</h2>
+          <p className="text-xs text-slate-500">
+            Precedence: Employee Grant → Designation (e.g. Stitching Worker) → Department → Company Default.
+          </p>
+          <form onSubmit={savePolicyRule} className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-600">Leave Type</label>
+              <select
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                value={ruleLeaveTypeID}
+                onChange={(e) => setRuleLeaveTypeID(e.target.value)}
+                required
+              >
+                {activeLeaveTypes.map((t) => (
+                  <option key={t.leave_type_id} value={t.leave_type_id}>
+                    {t.code} — {t.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-600">Scope</label>
+              <select
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                value={ruleScope}
+                onChange={(e) => {
+                  setRuleScope(e.target.value as any);
+                  setRuleTargetID("");
+                }}
+              >
+                <option value="designation">Designation (e.g. Stitching Worker)</option>
+                <option value="department">Department (e.g. Stitching)</option>
+                <option value="company">Company-wide Override</option>
+                <option value="employee">Specific Employee</option>
+              </select>
+            </div>
+
+            {ruleScope !== "company" && (
+              <div className="col-span-2">
+                <label className="mb-1 block text-xs font-medium text-slate-600">
+                  Target {ruleScope.charAt(0).toUpperCase() + ruleScope.slice(1)}
+                </label>
+                <select
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                  value={ruleTargetID}
+                  onChange={(e) => setRuleTargetID(e.target.value)}
+                  required
+                >
+                  <option value="">Select {ruleScope}...</option>
+                  {ruleScope === "designation" &&
+                    designations.map((d) => (
+                      <option key={d.org_unit_id} value={d.org_unit_id}>{d.name}</option>
+                    ))}
+                  {ruleScope === "department" &&
+                    departments.map((d) => (
+                      <option key={d.org_unit_id} value={d.org_unit_id}>{d.name}</option>
+                    ))}
+                  {ruleScope === "employee" &&
+                    employees.map((e) => (
+                      <option key={e.employee_id} value={e.employee_id}>{e.employee_code} — {e.full_name}</option>
+                    ))}
+                </select>
+              </div>
+            )}
+
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-600">Annual Quota (days)</label>
+              <input
+                type="number"
+                min={0}
+                step="0.5"
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                value={ruleQuota}
+                onChange={(e) => setRuleQuota(Number(e.target.value))}
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-600">Policy Notes</label>
+              <input
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                value={ruleNotes}
+                onChange={(e) => setRuleNotes(e.target.value)}
+                placeholder="e.g. Floor workers quota"
+              />
+            </div>
+            <label className="col-span-2 flex items-center gap-2 text-xs text-slate-700">
+              <input type="checkbox" checked={ruleEligible} onChange={(e) => setRuleEligible(e.target.checked)} />
+              Eligible for this leave (uncheck to block this group from this leave type)
+            </label>
+            <button className="col-span-2 rounded-lg bg-slate-800 py-2 text-sm font-semibold text-white hover:bg-slate-900">
+              Save Policy Rule
+            </button>
+          </form>
+
+          <div className="divide-y divide-slate-100">
+            {policies.map((p) => (
+              <div key={p.rule_id} className="flex items-center justify-between py-2 text-xs">
+                <div>
+                  <span className="rounded bg-slate-100 px-1.5 py-0.5 font-semibold">{p.leave_type_code}</span>{" "}
+                  <span className="uppercase text-indigo-700 font-medium">{p.scope_type}</span>:{" "}
+                  <span className="font-medium text-slate-900">
+                    {p.designation_name || p.department_name || p.employee_name || "All Company"}
+                  </span>{" "}
+                  → {p.is_eligible ? `${p.annual_quota} days/yr` : "Not Eligible"}
+                  {p.notes ? <span className="text-slate-500"> • {p.notes}</span> : null}
+                </div>
+                <button
+                  onClick={() => deletePolicyRule(p.rule_id)}
+                  className="text-rose-600 hover:underline"
+                >
+                  Remove
+                </button>
+              </div>
+            ))}
+          </div>
+        </section>
+
+        {/* 4. Special Employee Leave Grant */}
+        <section className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
+          <h2 className="text-lg font-semibold">4. Grant Special Leave to Employee</h2>
+          <p className="text-xs text-slate-500">
+            Use this for employee-specific grants like <b>Maternity Leave (182 days)</b>, Paternity Leave, or Sabbatical.
+          </p>
+          <form onSubmit={grantSpecialLeave} className="space-y-3">
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-600">Employee</label>
+              <select
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                value={grantEmpID}
+                onChange={(e) => setGrantEmpID(e.target.value)}
+                required
+              >
+                <option value="">Select Employee</option>
+                {employees.map((e) => (
+                  <option key={e.employee_id} value={e.employee_id}>
+                    {e.employee_code} — {e.full_name}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="grid grid-cols-3 gap-2">
+              <div className="col-span-2">
+                <label className="mb-1 block text-xs font-medium text-slate-600">Leave Type</label>
+                <select
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                  value={grantTypeID}
+                  onChange={(e) => setGrantTypeID(e.target.value)}
+                  required
+                >
+                  {activeLeaveTypes.map((t) => (
+                    <option key={t.leave_type_id} value={t.leave_type_id}>
+                      {t.code} — {t.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-600">Granted Days</label>
+                <input
+                  type="number"
+                  min={0}
+                  step="0.5"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                  value={grantDays}
+                  onChange={(e) => setGrantDays(Number(e.target.value))}
+                />
+              </div>
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-600">Details / Justification</label>
+              <input
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                value={grantNotes}
+                onChange={(e) => setGrantNotes(e.target.value)}
+                placeholder="e.g. Maternity leave approved by HR"
+              />
+            </div>
+            <button className="w-full rounded-lg bg-emerald-600 py-2 text-sm font-semibold text-white hover:bg-emerald-700">
+              Grant Leave Balance to Employee
+            </button>
+          </form>
+        </section>
+      </div>
+
+      {/* Leave Requests Table */}
+      <section className="mt-6 rounded-xl border border-slate-200 bg-white p-5">
+        <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+          <h2 className="text-lg font-semibold">Leave Requests ({requests.length})</h2>
+          <select
+            className="rounded-lg border border-slate-300 px-3 py-1.5 text-sm"
+            value={statusFilter}
+            onChange={(e) => setStatusFilter(e.target.value)}
+          >
+            <option value="">All statuses</option>
+            <option value="pending">Pending</option>
+            <option value="approved">Approved</option>
+            <option value="rejected">Rejected</option>
+            <option value="cancelled">Cancelled</option>
+          </select>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-sm">
+            <thead className="border-b border-slate-200 text-xs uppercase text-slate-500">
+              <tr>
+                <th className="py-2">Employee</th>
+                <th>Type</th>
+                <th>Dates</th>
+                <th>Days</th>
+                <th>Reason / Doc</th>
+                <th>Status</th>
+                <th className="text-right">Actions</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {requests.map((req) => (
+                <tr key={req.request_id}>
+                  <td className="py-2.5">
+                    <span className="font-medium text-slate-900">{req.employee_name || req.employee_id}</span>
+                    {req.employee_code && (
+                      <span className="ml-1.5 text-xs text-slate-500">({req.employee_code})</span>
+                    )}
+                  </td>
+                  <td>
+                    <span className="rounded bg-slate-100 px-1.5 py-0.5 text-xs font-medium">
+                      {req.leave_type_code || req.leave_type_name}
+                    </span>
+                  </td>
+                  <td className="text-xs text-slate-700">
+                    {req.start_date} → {req.end_date}
+                  </td>
+                  <td>{req.total_days}</td>
+                  <td className="text-xs text-slate-600">
+                    {req.reason || "—"}
+                    {req.attachment_url && (
+                      <div>
+                        <a href={req.attachment_url} target="_blank" rel="noreferrer" className="text-indigo-600 underline">
+                          Attachment
+                        </a>
+                      </div>
+                    )}
+                  </td>
+                  <td>
+                    <span
+                      className={`rounded px-2 py-0.5 text-xs font-medium capitalize ${
+                        req.status === "approved"
+                          ? "bg-emerald-50 text-emerald-700"
+                          : req.status === "rejected"
+                          ? "bg-rose-50 text-rose-700"
+                          : req.status === "cancelled"
+                          ? "bg-slate-100 text-slate-500"
+                          : "bg-amber-50 text-amber-700"
+                      }`}
+                    >
+                      {req.status}
+                    </span>
+                  </td>
+                  <td className="text-right space-x-2 whitespace-nowrap">
+                    {req.status === "pending" && (
+                      <>
+                        <button
+                          onClick={() => reviewLeave(req.request_id, true)}
+                          className="rounded bg-emerald-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-emerald-700"
+                        >
+                          Approve
+                        </button>
+                        <button
+                          onClick={() => reviewLeave(req.request_id, false)}
+                          className="rounded bg-rose-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-rose-700"
+                        >
+                          Reject
+                        </button>
+                        <button
+                          onClick={() => cancelLeave(req.request_id)}
+                          className="rounded border border-slate-300 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                        >
+                          Cancel
+                        </button>
+                      </>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </AppShell>
+  );
+}
+```
+
+---
+
+### Apply Migration & Rebuild
+1. Apply `migrations/0007_leave_policies_and_grants.up.sql`:
+   ```bash
+   docker exec -i mr-store-postgres sh -c 'psql -U "${POSTGRES_USER:-postgres}" -d mbison_hr_db' \
+     < mbison-hr-api/migrations/0007_leave_policies_and_grants.up.sql
+   ```
+2. Build & restart `mbison-hr-api` and `mbison-hr-web`:
+   ```bash
+   cd mbison-hr-api && go mod tidy && go build ./cmd/api
+   ```
+   ```bash
+   docker compose --env-file mr-store-manager/.env -f docker-compose.local.yml up -d --build mbison-hr-api mbison-hr-web
+   ```
+
+When you're ready for **`attendance`** (devices, schedules, resolution, adapters) or **`payroll`**, paste its files next!
+Google AI models may make mistakes, so double-check outputs.
+Use Arrow Up and Arrow Down to select a turn, Enter to jump to it, and Escape to return to the chat.
+Start typing a prompt to see what our models can do
+
+
+
+
+
+
+
+Response ready.
